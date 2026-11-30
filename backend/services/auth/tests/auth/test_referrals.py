@@ -58,7 +58,7 @@ def test_link_and_the_invite_page(client: TestClient) -> None:
 def test_signing_up_through_a_link(client: TestClient) -> None:
     _, s_token, _ = _setup(client)
     code = client.get("/api/v1/referrals/me", headers=_auth(s_token)).json()["code"]
-    body = {"firstname": "Bola", "lastname": "Friend", "email": "bola@example.com", "password": "Passw0rd!x", "confirm_password": "Passw0rd!x"}
+    body = {"firstname": "Bola", "lastname": "Friend", "email": "bola@example.com", "password": "Passw0rd!x", "confirm_password": "Passw0rd!x", "accept_terms": True}
     r = client.post("/api/v1/student/signup", json={**body, "referral_code": code})
     assert r.status_code in (200, 201), r.json()
     # A bad code never stops a sign-up.

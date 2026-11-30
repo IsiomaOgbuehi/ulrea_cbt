@@ -465,6 +465,12 @@ def _signup_sync(session: Session, signup_data: SignUp) -> tuple[UserModel, Orga
     user_email: str = signup_data.user.email.strip().lower()
     org_email: str = signup_data.organization.email.strip().lower()
 
+    if not signup_data.accept_terms:
+        raise HTTPException(status_code=422, detail={"message": "Please agree to the terms of use and privacy notice."})
+    if not signup_data.confirm_parental_consent:
+        raise HTTPException(status_code=422, detail={
+            "message": "Please confirm you have parents' or guardians' consent for students under 18.",
+        })
     if signup_data.user.password != signup_data.user.confirm_password:
         raise HTTPException(
             status_code=422, detail={"message": "Password and Confirm password mismatch"}
@@ -489,6 +495,7 @@ def _signup_sync(session: Session, signup_data: SignUp) -> tuple[UserModel, Orga
                 "password": PasswordHasher.create(signup_data.user.password),
                 "verified": False,
                 "verification_method": VerificationMethod.EMAIL_OTP,
+                "terms_accepted_at": datetime.now(timezone.utc),
             },
         )
         session.add(user)
@@ -499,6 +506,7 @@ def _signup_sync(session: Session, signup_data: SignUp) -> tuple[UserModel, Orga
             update={
                 "owner_user_id": user.id,
                 "slug": signup_data.organization.slug or _slugify(signup_data.organization.name),
+                "parental_consent_confirmed_at": datetime.now(timezone.utc),
             },
         )
         session.add(organization)
