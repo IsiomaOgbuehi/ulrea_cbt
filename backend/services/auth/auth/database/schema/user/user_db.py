@@ -30,6 +30,8 @@ class UserBase(SQLModel):
     external_exams_seen_at: datetime | None = Field(sa_type=UTCTimestamp, default=None, nullable=True)
     # Sign-ins from before this moment end at their next token refresh.
     password_changed_at: datetime | None = Field(sa_type=UTCTimestamp, default=None, nullable=True)
+    # When they agreed to the terms and privacy notice at sign-up.
+    terms_accepted_at: datetime | None = Field(sa_type=UTCTimestamp, default=None, nullable=True)
 
 
 

@@ -44,7 +44,9 @@ SIGNUP_PAYLOAD = {
         'role': 'super_admin',
         'password': 'chekicicici',
         'confirm_password': 'chekicicici'
-    }
+    },
+    'accept_terms': True,
+    'confirm_parental_consent': True,
 }
 
 USER_EMAIL = SIGNUP_PAYLOAD['user']['email']

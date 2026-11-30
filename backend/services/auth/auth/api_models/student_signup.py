@@ -17,6 +17,7 @@ class StudentSelfSignup(BaseModel):
     password: str
     confirm_password: str
     referral_code: str | None = None      # from a student's share link
+    accept_terms: bool = False             # must be true: terms of use and privacy notice
 
 
 class OrgSubscribeRequest(BaseModel):
