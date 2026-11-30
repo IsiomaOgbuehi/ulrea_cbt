@@ -1,0 +1,96 @@
+# Nightly encrypted backups of the production auth and cbt databases to a
+# private DigitalOcean Spaces bucket, kept for BACKUP_RETENTION_DAYS (default 30).
+# From there they are copied by hand to a server in Nigeria.
+#
+# Uses the "production" GitHub environment:
+#   secrets   AUTH_DATABASE_URL, CBT_DATABASE_URL   (already there for deploys)
+#             BACKUP_SPACES_KEY, BACKUP_SPACES_SECRET   (a Spaces access key for the backup bucket only)
+#   variables BACKUP_SPACES_BUCKET    e.g. juwazi-db-backups  (PRIVATE; not the media bucket)
+#             BACKUP_SPACES_REGION    e.g. fra1
+#             BACKUP_AGE_RECIPIENT    the PUBLIC key from `age-keygen` (age1...); the private key never leaves your hands
+#             BACKUP_RETENTION_DAYS   optional, default 30
+#
+# Restore (on the server that holds the private key):
+#   age -d -i key.txt auth-2026-12-01T0117Z.dump.age > auth.dump
+#   pg_restore --clean --if-exists --no-owner -d "$TARGET_DATABASE_URL" auth.dump
+name: Database backup
+
+on:
+  schedule:
+    - cron: "17 1 * * *"     # 01:17 UTC = 02:17 in Lagos, every night
+  workflow_dispatch:
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.BACKUP_SPACES_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_SPACES_SECRET }}
+      AWS_DEFAULT_REGION: us-east-1          # Spaces ignores it, but the AWS CLI needs one
+      BUCKET: ${{ vars.BACKUP_SPACES_BUCKET }}
+      ENDPOINT: https://${{ vars.BACKUP_SPACES_REGION }}.digitaloceanspaces.com
+      RECIPIENT: ${{ vars.BACKUP_AGE_RECIPIENT }}
+      RETENTION_DAYS: ${{ vars.BACKUP_RETENTION_DAYS || '30' }}
+    steps:
+      - name: Check the settings
+        run: |
+          missing=""
+          for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY BUCKET RECIPIENT; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          [ -n "${{ vars.BACKUP_SPACES_REGION }}" ] || missing="$missing BACKUP_SPACES_REGION"
+          if [ -n "$missing" ]; then echo "::error::Missing backup settings:$missing"; exit 1; fi
+          case "$RECIPIENT" in age1*) ;; *) echo "::error::BACKUP_AGE_RECIPIENT must be an age public key (age1...)"; exit 1;; esac
+
+      - name: Install pg_dump 17 and age
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17 age
+          pg_dump --version
+
+      - name: Dump, encrypt and upload
+        env:
+          AUTH_DATABASE_URL: ${{ secrets.AUTH_DATABASE_URL }}
+          CBT_DATABASE_URL: ${{ secrets.CBT_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          stamp=$(date -u +%Y-%m-%dT%H%MZ)
+          day=$(date -u +%Y-%m-%d)
+          mkdir -p out
+          for svc in auth cbt; do
+            var="$(echo "$svc" | tr a-z A-Z)_DATABASE_URL"
+            url="${!var}"
+            # Custom format: compressed, and restores selectively with pg_restore.
+            pg_dump --format=custom --no-owner --no-privileges --schema=public \
+              --dbname="$url" --file="out/$svc.dump"
+            pg_restore --list "out/$svc.dump" > /dev/null      # the dump is readable
+            size=$(stat -c %s "out/$svc.dump")
+            [ "$size" -gt 1024 ] || { echo "::error::$svc dump is suspiciously small ($size bytes)"; exit 1; }
+            age --recipient "$RECIPIENT" --output "out/$svc-$stamp.dump.age" "out/$svc.dump"
+            rm "out/$svc.dump"
+            aws s3 cp "out/$svc-$stamp.dump.age" "s3://$BUCKET/backups/$day/" \
+              --endpoint-url "$ENDPOINT" --acl private --only-show-errors
+            echo "$svc: $(numfmt --to=iec "$size") uploaded to backups/$day/"
+          done
+
+      - name: Delete backups older than the retention period
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d "-${RETENTION_DAYS} days" +%Y-%m-%d)
+          aws s3 ls "s3://$BUCKET/backups/" --endpoint-url "$ENDPOINT" | awk '/PRE/ {print $2}' | tr -d / |
+          while read -r day; do
+            if [[ "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$day" < "$cutoff" ]]; then
+              aws s3 rm "s3://$BUCKET/backups/$day/" --recursive --endpoint-url "$ENDPOINT" --only-show-errors
+              echo "Deleted backups from $day"
+            fi
+          done

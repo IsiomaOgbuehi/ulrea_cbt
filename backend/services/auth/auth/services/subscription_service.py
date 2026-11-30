@@ -34,6 +34,8 @@ class SubscriptionService:
         """
         if payload.password != payload.confirm_password:
             raise HTTPException(status_code=422, detail="Passwords do not match.")
+        if not payload.accept_terms:
+            raise HTTPException(status_code=422, detail="Please agree to the terms of use and privacy notice.")
 
         existing = session.exec(
             select(UserModel).where(UserModel.email == payload.email.lower().strip())
@@ -55,7 +57,8 @@ class SubscriptionService:
             verified=False,
             is_first_login=False,   # password-based, no Q&A setup needed
             role=UserRole.STUDENT,
-            verification_method=VerificationMethod.EMAIL_OTP
+            verification_method=VerificationMethod.EMAIL_OTP,
+            terms_accepted_at=datetime.now(timezone.utc),
         )
         session.add(user)
         session.commit()

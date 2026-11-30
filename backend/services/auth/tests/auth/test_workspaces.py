@@ -12,6 +12,8 @@ SECOND_ORG_PAYLOAD: dict[str, Any] = {
     "organization": {**SIGNUP_PAYLOAD["organization"], "name": "Second School", "slug": "second-school",
                      "email": "office@second.edu", "phone": "+2348000000002"},
     "user": {**SIGNUP_PAYLOAD["user"], "firstname": "Bola", "email": SECOND_OWNER, "phone": "+1848000002"},
+    "accept_terms": True,
+    "confirm_parental_consent": True,
 }
 INVITE = {"firstname": "John", "lastname": "Doe", "email": USER_EMAIL, "phone": "+1848234593", "role": "teacher"}
 

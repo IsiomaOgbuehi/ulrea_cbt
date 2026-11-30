@@ -53,3 +53,6 @@ class OrganizationModel(OrganizationBase, table=True):
         index=True,
         nullable=False,
     )
+    # At sign-up the organisation confirmed it holds parents' or guardians'
+    # consent for the students under 18 it adds.
+    parental_consent_confirmed_at: datetime | None = Field(sa_type=UTCTimestamp, default=None, nullable=True)
