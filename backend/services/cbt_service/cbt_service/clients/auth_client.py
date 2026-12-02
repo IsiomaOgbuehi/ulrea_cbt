@@ -4,6 +4,7 @@ import json
 import logging
 from uuid import UUID
 import time
+from datetime import datetime
 from typing import ClassVar
 
 
@@ -14,6 +15,30 @@ from cbt_service.schemas.item_subject_schemas import UserSummary
 
 logger: logging.Logger = logging.getLogger(__name__)
 
+
+
+class CohortRef(BaseModel):
+    id: UUID
+    name: str
+    academic_year: str | None = None
+    status: str
+
+
+class CohortMemberRef(BaseModel):
+    student_id: UUID
+    status: str
+    joined_at: datetime
+    ended_at: datetime | None = None
+
+
+class PaymentState(BaseModel):
+    reference: str
+    status: str
+    amount: float
+    currency: str
+    user_id: UUID
+    transcript_request_id: UUID | None = None
+    paid_at: datetime | None = None
 
 
 class AuthClient:
@@ -476,6 +501,34 @@ class AuthClient:
         await self._cache_set(key, "1" if allowed else f"0:{reason or ''}", self.EXAM_STARTS_TTL_SECONDS)
         return allowed, reason
 
+    ORG_PROFILE_TTL_SECONDS: int = 300
+
+    async def org_profile(self, org_id: UUID) -> dict[str, str | None]:
+        """The organisation's name, logo and type (certificates, report cards). Cached for 5 minutes;
+        {} if the auth service can't be reached (the caller decides what to show)."""
+        key = f"org_profile:{org_id}"
+        cached = await self._cache_get(key)
+        if cached is not None:
+            loaded: dict[str, str | None] = json.loads(cached)
+            return loaded
+        try:
+            response: httpx.Response = await get_http_client().get(
+                f"{self.base_url}/api/v1/internal/orgs/{org_id}/profile",
+                headers={"X-Internal-Secret": settings.INTERNAL_SECRET},
+                timeout=self.REQUEST_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError:
+            logger.warning("Couldn't load the profile of org %s", org_id)
+            return {}
+        if response.status_code != 200:
+            return {}
+        data: dict[str, str | None] = {
+            "name": response.json().get("name"), "logo_url": response.json().get("logo_url"),
+            "organization_type": response.json().get("organization_type"),
+        }
+        await self._cache_set(key, json.dumps(data), self.ORG_PROFILE_TTL_SECONDS)
+        return data
+
     async def get_cohort_student_ids(self, cohort_id: UUID, org_id: UUID) -> list[UUID]:
         """
         Active student IDs in a cohort, for assigning an exam to it. Not cached:
@@ -557,3 +610,123 @@ class AuthClient:
             return [UUID(i) for i in response.json()]
         except (httpx.HTTPError, ValueError) as exc:
             raise RuntimeError("Could not verify students with auth service.") from exc
+
+    # ------------------------------------------------------------ report cards and transcripts
+
+    async def _internal_get(self, path: str, org_id: UUID | None = None) -> httpx.Response:
+        headers: dict[str, str] = {"X-Internal-Secret": settings.INTERNAL_SECRET}
+        if org_id is not None:
+            headers["X-Org-Id"] = str(org_id)
+        try:
+            return await get_http_client().get(
+                f"{self.base_url}/api/v1/internal{path}", headers=headers, timeout=self.REQUEST_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError:
+            raise HTTPException(status_code=502, detail="Could not reach the auth service. Please try again.")
+
+    async def org_cohorts(self, org_id: UUID) -> list[CohortRef]:
+        """The organisation's classes, any status."""
+        response = await self._internal_get(f"/orgs/{org_id}/cohorts")
+        if response.status_code != 200:
+            raise HTTPException(status_code=502, detail="Couldn't load the classes. Please try again.")
+        return [CohortRef.model_validate(c) for c in response.json()]
+
+    async def cohort_members(self, cohort_id: UUID, org_id: UUID) -> list[CohortMemberRef]:
+        """Everyone who is or was in a class."""
+        response = await self._internal_get(f"/cohorts/{cohort_id}/members", org_id)
+        if response.status_code != 200:
+            raise HTTPException(status_code=502, detail="Couldn't load the class list. Please try again.")
+        return [CohortMemberRef.model_validate(m) for m in response.json()]
+
+    async def staff_cohort_ids(self, user_id: UUID, org_id: UUID) -> set[UUID]:
+        """Classes a staff member is assigned to."""
+        response = await self._internal_get(f"/staff/{user_id}/cohort_ids", org_id)
+        if response.status_code != 200:
+            raise HTTPException(status_code=502, detail="Couldn't load your classes. Please try again.")
+        return {UUID(str(i)) for i in response.json()}
+
+    async def transcript_checkout(
+        self, *, request_id: UUID, user_id: UUID, org_id: UUID, amount: float, currency: str,
+        description: str, redirect_url: str,
+    ) -> tuple[str, str]:
+        """Start paying a transcript fee: (payment reference, checkout URL)."""
+        try:
+            response: httpx.Response = await get_http_client().post(
+                f"{self.base_url}/api/v1/internal/payments/transcript-checkout",
+                json={
+                    "request_id": str(request_id), "user_id": str(user_id), "org_id": str(org_id),
+                    "amount": amount, "currency": currency, "description": description, "redirect_url": redirect_url,
+                },
+                headers={"X-Internal-Secret": settings.INTERNAL_SECRET},
+                timeout=20.0,
+            )
+        except httpx.HTTPError:
+            raise HTTPException(status_code=502, detail="Couldn't reach the payment service. Please try again.")
+        if response.status_code != 200:
+            detail: str = "Couldn't start the payment. Please try again."
+            try:
+                detail = str(response.json().get("detail") or detail)
+            except ValueError:
+                pass
+            raise HTTPException(status_code=502, detail=detail)
+        body: dict[str, str] = response.json()
+        return body["reference"], body["checkout_url"]
+
+    async def send_emails(self, messages: list[dict[str, str | None]]) -> int:
+        """Queue emails in the auth service: {user_id, email?, subject, html}; without
+        an email it goes to the user's login email. Returns how many were queued;
+        never raises (an email failing mustn't undo what was done)."""
+        if not messages:
+            return 0
+        queued: int = 0
+        for start in range(0, len(messages), 500):
+            try:
+                response: httpx.Response = await get_http_client().post(
+                    f"{self.base_url}/api/v1/internal/emails",
+                    json={"messages": messages[start:start + 500]},
+                    headers={"X-Internal-Secret": settings.INTERNAL_SECRET},
+                    timeout=20.0,
+                )
+                if response.status_code == 200:
+                    queued += int(response.json().get("queued", 0))
+                else:
+                    logger.warning("Auth refused emails: %s %s", response.status_code, response.text[:200])
+            except (httpx.HTTPError, ValueError):
+                logger.warning("Couldn't reach auth to send emails", exc_info=True)
+        return queued
+
+    async def confirm_payment(self, reference: str) -> PaymentState | None:
+        """Where a payment stands (checked with the provider). None if unknown or unreachable."""
+        try:
+            response: httpx.Response = await get_http_client().post(
+                f"{self.base_url}/api/v1/internal/payments/{reference}/confirm",
+                headers={"X-Internal-Secret": settings.INTERNAL_SECRET},
+                timeout=20.0,
+            )
+        except httpx.HTTPError:
+            logger.warning("Couldn't confirm payment %s", reference)
+            return None
+        if response.status_code != 200:
+            return None
+        return PaymentState.model_validate(response.json())
+
+    async def students_by_number(self, org_id: UUID, numbers: list[str]) -> dict[str, tuple[UUID, str]]:
+        """Students with these admission / candidate numbers: lowercased number -> (id, name)."""
+        wanted = list(dict.fromkeys(n.strip() for n in numbers if n and n.strip()))
+        if not wanted:
+            return {}
+        try:
+            response: httpx.Response = await get_http_client().post(
+                f"{self.base_url}/api/v1/internal/orgs/{org_id}/students/by-number",
+                json={"numbers": wanted},
+                headers={"X-Internal-Secret": settings.INTERNAL_SECRET},
+                timeout=20.0,
+            )
+        except httpx.HTTPError:
+            raise HTTPException(status_code=502, detail="Could not reach the auth service. Please try again.")
+        if response.status_code != 200:
+            raise HTTPException(status_code=502, detail="Couldn't match the students. Please try again.")
+        out: dict[str, tuple[UUID, str]] = {}
+        for row in response.json():
+            out[str(row["number"]).strip().lower()] = (UUID(str(row["student_id"])), str(row["name"]))
+        return out

@@ -12,14 +12,14 @@ from cbt_service.dependencies import require_candidate_or, require_permission, r
 
 router = APIRouter(prefix="/uploads", tags=["uploads"])
 
-# Same roles that can create and edit items.
+# Same roles that can create and edit items, plus settings managers (signatures).
 
 
 ''' UPLOAD IMAGE 🖼️ '''
 @router.post("/images", response_model=ImageUploadRead, status_code=201)
 async def upload_image(
     file: UploadFile = File(...),
-    current_user: CurrentUser = Depends(require_permission(P.QUESTIONS_MANAGE)),
+    current_user: CurrentUser = Depends(require_permission(P.QUESTIONS_MANAGE, P.SETTINGS_MANAGE, P.CERTIFICATES_SETTINGS)),  # certificate signatures
     storage: FileStorage = Depends(get_storage),
 ) -> ImageUploadRead:
     """

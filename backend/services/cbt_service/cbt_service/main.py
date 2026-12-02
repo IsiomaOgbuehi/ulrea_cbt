@@ -16,7 +16,7 @@ from cbt_service.core.redis.redis_client import redis_client
 from cbt_service.database.database import database_engine as engine
 from cbt_service.core.migration_check import check_migrations
 from starlette.concurrency import run_in_threadpool
-from cbt_service.api.v1.routes import subjects, items, exams, attempts, internal,violations, exam_violations, uploads, banks_topics, periods, difficulty_levels, marking, network, external, question_library
+from cbt_service.api.v1.routes import subjects, items, exams, attempts, internal,violations, exam_violations, uploads, banks_topics, periods, difficulty_levels, marking, network, external, question_library, certificates, certificate_designs, badges, report_cards, transcripts, entered_results
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -119,6 +119,12 @@ app.include_router(marking.router, prefix="/api/v1")
 # Exam AND ATTEMPT SERVICES
 app.include_router(exams.router, prefix="/api/v1")
 app.include_router(attempts.router, prefix="/api/v1")
+app.include_router(certificates.router, prefix="/api/v1")
+app.include_router(certificate_designs.router, prefix="/api/v1")
+app.include_router(badges.router, prefix="/api/v1")
+app.include_router(report_cards.router, prefix="/api/v1")
+app.include_router(transcripts.router, prefix="/api/v1")
+app.include_router(entered_results.router, prefix="/api/v1")
 
 # Internal
 app.include_router(internal.router)

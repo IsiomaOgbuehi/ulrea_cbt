@@ -57,6 +57,23 @@ class P(str, Enum):
     VIOLATIONS_REVIEW = "violations.review"
     ATTEMPTS_RESET = "attempts.reset"
     ATTEMPTS_EXTRA_TIME = "attempts.extra_time"
+    # Certificates
+    CERTIFICATES_VIEW = "certificates.view"
+    CERTIFICATES_ISSUE = "certificates.issue"
+    CERTIFICATES_SETTINGS = "certificates.settings"
+    BADGES_AWARD = "badges.award"
+    BADGES_MANAGE = "badges.manage"
+    # Report cards (term results)
+    REPORT_CARDS_VIEW = "report_cards.view"
+    REPORT_CARDS_ENTER_SCORES = "report_cards.enter_scores"
+    REPORT_CARDS_COMMENT = "report_cards.comment"
+    REPORT_CARDS_APPROVE = "report_cards.approve"
+    REPORT_CARDS_PUBLISH = "report_cards.publish"
+    REPORT_CARDS_SETTINGS = "report_cards.settings"
+    # Transcripts
+    TRANSCRIPTS_VIEW = "transcripts.view"
+    TRANSCRIPTS_ISSUE = "transcripts.issue"
+    TRANSCRIPTS_SETTINGS = "transcripts.settings"
     # People
     CANDIDATES_VIEW = "candidates.view"
     CANDIDATES_MANAGE = "candidates.manage"
@@ -115,6 +132,23 @@ CATALOG: dict[P, PermissionInfo] = {
     P.ATTEMPTS_RESET: PermissionInfo("Results", "Reset attempts", "Let a candidate start an exam again.", implies=(P.RESULTS_VIEW,)),
     P.ATTEMPTS_EXTRA_TIME: PermissionInfo("Results", "Give extra time", "Add time to a candidate's exam after a disruption such as a power cut. Their answers are kept, and an exam that ran out of time reopens.", implies=(P.RESULTS_VIEW,)),
 
+    P.CERTIFICATES_VIEW: PermissionInfo("Certificates", "View certificates", "See the organisation's issued certificates and each exam's certificate rule."),
+    P.CERTIFICATES_ISSUE: PermissionInfo("Certificates", "Issue certificates", "Set an exam's certificate rule, issue certificates and revoke or reissue them.", implies=(P.CERTIFICATES_VIEW,)),
+    P.CERTIFICATES_SETTINGS: PermissionInfo("Certificates", "Certificate settings and designs", "Change the certificate design, signatures, numbering and emails, and upload the organisation's own designs.", implies=(P.CERTIFICATES_VIEW,)),
+    P.BADGES_AWARD: PermissionInfo("Certificates", "Award badges", "Give staff-awarded badges to candidates and revoke them (assigned: candidates in their groups).", scoped=True),
+    P.BADGES_MANAGE: PermissionInfo("Certificates", "Manage badges", "Create, edit and archive badges and their automatic rules.", implies=(P.BADGES_AWARD,)),
+
+    P.REPORT_CARDS_VIEW: PermissionInfo("Report cards", "View report cards", "See classes' term results, score sheets and report cards.", scoped=True),
+    P.REPORT_CARDS_ENTER_SCORES: PermissionInfo("Report cards", "Enter scores", "Type marks not taken on Juwazi into score sheets (assigned: their subjects).", scoped=True, implies=(P.REPORT_CARDS_VIEW,)),
+    P.REPORT_CARDS_COMMENT: PermissionInfo("Report cards", "Class teacher comments", "Write class teacher comments and send a class for approval (assigned: their classes).", scoped=True, implies=(P.REPORT_CARDS_VIEW,)),
+    P.REPORT_CARDS_APPROVE: PermissionInfo("Report cards", "Approve report cards", "Write the principal's comment, then approve a class or return it to the class teacher.", implies=(P.REPORT_CARDS_VIEW,)),
+    P.REPORT_CARDS_PUBLISH: PermissionInfo("Report cards", "Publish report cards", "Publish, unpublish and withhold report cards.", implies=(P.REPORT_CARDS_VIEW,)),
+    P.REPORT_CARDS_SETTINGS: PermissionInfo("Report cards", "Result settings", "Set score columns, grades, approval and publishing, and emails to students.", implies=(P.REPORT_CARDS_VIEW,)),
+
+    P.TRANSCRIPTS_VIEW: PermissionInfo("Transcripts", "View transcripts", "See transcript requests and issued transcripts."),
+    P.TRANSCRIPTS_ISSUE: PermissionInfo("Transcripts", "Issue transcripts", "Issue or reject requested transcripts, record payments made at the school, and revoke transcripts.", implies=(P.TRANSCRIPTS_VIEW,)),
+    P.TRANSCRIPTS_SETTINGS: PermissionInfo("Transcripts", "Transcript settings", "Turn transcript requests on or off and set the fee.", implies=(P.TRANSCRIPTS_VIEW,)),
+
     P.CANDIDATES_VIEW: PermissionInfo("People", "View candidates", "See the list of candidates."),
     P.CANDIDATES_MANAGE: PermissionInfo("People", "Manage candidates", "Add, edit, move, export candidates and reset their sign-in.", implies=(P.CANDIDATES_VIEW,)),
     P.COHORTS_VIEW: PermissionInfo("People", "View groups", "See groups (cohorts), their members and staff.", scoped=True),
@@ -123,7 +157,7 @@ CATALOG: dict[P, PermissionInfo] = {
     P.STAFF_MANAGE: PermissionInfo("People", "Manage staff", "Invite, edit and remove staff.", implies=(P.STAFF_VIEW,)),
     P.ROLES_MANAGE: PermissionInfo("People", "Manage roles", "Create roles and choose their permissions.", implies=(P.STAFF_VIEW,)),
 
-    P.SETTINGS_MANAGE: PermissionInfo("Organisation", "Manage settings", "Change organisation settings, periods and labels."),
+    P.SETTINGS_MANAGE: PermissionInfo("Organisation", "Manage settings", "Change organisation settings, periods and labels.", implies=(P.CERTIFICATES_SETTINGS, P.REPORT_CARDS_SETTINGS)),
     P.BILLING_VIEW: PermissionInfo("Organisation", "View subscription", "See the plan and usage limits."),
     P.BILLING_PAY_EXAM_ACCESS: PermissionInfo("Organisation", "Pay for exam access", "Pay for candidates' access to exam bodies.", implies=(P.BILLING_VIEW,)),
     P.BILLING_MANAGE: PermissionInfo("Organisation", "Manage subscription", "Start a trial or change the plan.", implies=(P.BILLING_VIEW,)),
@@ -158,6 +192,9 @@ DEFAULT_ROLE_GRANTS: dict[str, Grants] = {
         P.RESULTS_MARK: "assigned",
         P.VIOLATIONS_REVIEW: "assigned",
         P.COHORTS_VIEW: "assigned",
+        P.REPORT_CARDS_ENTER_SCORES: "assigned",
+        P.REPORT_CARDS_COMMENT: "assigned",
+        P.BADGES_AWARD: "assigned",
     },
     "supervisor": {
         P.EXAMS_VIEW: "assigned",
