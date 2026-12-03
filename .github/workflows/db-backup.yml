@@ -13,6 +13,16 @@
 # Restore (on the server that holds the private key):
 #   age -d -i key.txt auth-2026-12-01T0117Z.dump.age > auth.dump
 #   pg_restore --clean --if-exists --no-owner -d "$TARGET_DATABASE_URL" auth.dump
+
+# Restore with python:
+#python3 - <<'EOF'
+#from pyrage import decrypt, x25519
+#key = x25519.Identity.from_str(open("juwazi-backup-key.txt").read().strip())
+#data = decrypt(open("auth-2026-11-30T1723Z.dump.age", "rb").read(), [key])
+#open("auth.dump", "wb").write(data)
+#print("Decrypted", len(data), "bytes; starts with", data[:5])
+#EOF
+
 name: Database backup
 
 on:

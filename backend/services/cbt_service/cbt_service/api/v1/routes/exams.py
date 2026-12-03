@@ -3,6 +3,8 @@ from uuid import UUID
 from datetime import date
 from fastapi import APIRouter, Depends, HTTPException, Query
 from starlette.concurrency import run_in_threadpool
+from cbt_service.api.v1.routes.certificates import issue_due_for_exam
+from cbt_service.api.v1.routes.badges import award_due_for_exam
 
 from cbt_service.database.models.enums.exam_enum import ExamStatus
 from cbt_service.database.models.exam import ExamAssignment
@@ -183,15 +185,20 @@ def update_max_attempts(
 
 ''' SHOW / HIDE RESULTS (APPROVED / LIVE / CLOSED) 📣 '''
 @router.patch("/{exam_id}/show-results", response_model=ExamRead)
-def update_show_results(
+async def update_show_results(
     exam_id: UUID,
     payload: ExamShowResultsUpdate,
     session: SessionDep,
     current_user: CurrentUser = Depends(require_permission(P.EXAMS_RELEASE_RESULTS)),
 ) -> ExamRead:
-    """Show candidates their scores and pass/fail (or hide them again)."""
-    exam = ExamService.update_show_results(session, exam_id, payload, current_user)
-    return ExamService.to_reads(session, [exam])[0]
+    """Show candidates their scores and pass/fail (or hide them again). Showing
+    them issues the certificates owed under an automatic certificate rule."""
+    exam = await run_in_threadpool(ExamService.update_show_results, session, exam_id, payload, current_user)
+    if exam.show_result_immediately:
+        org_id = exam.org_id
+        await issue_due_for_exam(session, exam)
+        await award_due_for_exam(session, exam_id, org_id)
+    return await run_in_threadpool(lambda: ExamService.to_reads(session, [exam])[0])
 
 
 ''' DELETE EXAM 🗑️ '''

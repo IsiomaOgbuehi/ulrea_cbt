@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     #           spaces -> https://{SPACES_BUCKET}.{SPACES_REGION}.cdn.digitaloceanspaces.com
     MEDIA_PUBLIC_BASE_URL: str | None = None
 
+    # The web app, for links back from payment pages (transcript fees).
+    FRONTEND_URL: str = "http://localhost:8080"
+
     # local backend
     MEDIA_ROOT: str = "media"        # folder files are written to
     MEDIA_URL_PATH: str = "/media"   # where this app serves MEDIA_ROOT

@@ -26,6 +26,7 @@ class PaymentPurpose(str, Enum):
     ORG_SEATS = "org_seats"
     EXAM_BODY_ACCESS = "exam_body_access"
     EXAM_BODY_BULK = "exam_body_bulk"
+    TRANSCRIPT = "transcript"            # a candidate pays a school's transcript fee (Juwazi pays the school)
 
 
 class PaymentStatus(str, Enum):
