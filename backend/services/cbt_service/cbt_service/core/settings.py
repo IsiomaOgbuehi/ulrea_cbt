@@ -10,6 +10,15 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "dev"
 
     # Database
+    # Connections per process. During an exam every autosave and heartbeat needs
+    # one briefly; keep pool_size + max_overflow (x replicas) under the
+    # database's connection limit.
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 5
+    # How long a request waits for a free connection before failing. Matches the
+    # web app's 30s request timeout, so a short database slowdown makes saves
+    # slower instead of failing them.
+    DB_POOL_TIMEOUT: int = 30
     DATABASE_URL: str = "" #  "postgresql://admin:admin@localhost:5432/item_bank" # 
 
     POSTGRES_SERVER: str | None = None

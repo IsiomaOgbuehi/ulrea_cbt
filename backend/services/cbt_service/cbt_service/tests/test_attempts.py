@@ -555,3 +555,60 @@ def test_reset_clears_violation_count(
     data = result.json()
     assert data["violation_count"] == 1  # not 3
     assert data["exam_terminated"] is False
+
+def test_autosave_and_attempt_load_use_few_queries(client, student_headers):
+    """The busiest exam requests stay cheap: each query holds a pooled connection
+    longer, and 50+ candidates autosave at once (a pool ran out in a live exam)."""
+    from collections.abc import Iterator
+    from typing import Any
+
+    from sqlalchemy import event
+
+    from cbt_service.database.database import database
+    from cbt_service.main import app
+
+    def prod_like_session() -> Iterator[Session]:
+        # As in production: loaded rows stay readable after commit, without a re-read.
+        with Session(engine, expire_on_commit=False) as session:
+            yield session
+
+    attempt = start_attempt(client, student_headers)
+    item_id = uuid4()
+    ensure_on_exam(attempt["id"], str(item_id))
+    body = {"item_id": str(item_id), "exam_item_id": str(item_id), "answer": ["A"],
+            "time_spent_seconds": 5, "is_flagged": False}
+
+    statements: list[str] = []
+
+    def count(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        statements.append(statement.split()[0].upper())
+
+    app.dependency_overrides[database.get_session] = prod_like_session
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        first = client.post(f"/api/v1/attempts/{attempt['id']}/responses", json=body, headers=student_headers)
+        assert first.status_code == 200, first.json()
+        assert statements == ["SELECT", "INSERT"], statements
+
+        statements.clear()
+        again = client.post(
+            f"/api/v1/attempts/{attempt['id']}/responses", json={**body, "answer": ["B"]}, headers=student_headers,
+        )
+        assert again.status_code == 200 and again.json()["answer"] == ["B"]
+        assert statements == ["SELECT", "UPDATE"], statements
+
+        statements.clear()
+        loaded = client.get(f"/api/v1/attempts/{attempt['id']}", headers=student_headers)
+        assert loaded.status_code == 200 and loaded.json()["status"] == "started"
+        assert statements == ["SELECT"], statements
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+        from .conftest import override_get_db
+        app.dependency_overrides[database.get_session] = override_get_db
+
+    # Another candidate's attempt is still not theirs, and a question not on the exam is refused.
+    other = make_auth_header({"sub": str(uuid4()), "org_id": str(ORG_ID), "role": "student", "verified": True,
+                              "type": "access", "jti": str(uuid4()), "exp": 9999999999})
+    assert client.post(f"/api/v1/attempts/{attempt['id']}/responses", json=body, headers=other).status_code == 404
+    stray = {**body, "item_id": str(uuid4())}
+    assert client.post(f"/api/v1/attempts/{attempt['id']}/responses", json=stray, headers=student_headers).status_code == 422

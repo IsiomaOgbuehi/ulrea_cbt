@@ -387,18 +387,29 @@ class AttemptService:
         answer that arrives within LATE_WINDOW (held up by the connection) is
         kept as a late answer for staff to decide on; it doesn't change the score.
         """
-        attempt = session.get(AttemptModel, attempt_id)
-        if attempt is None or attempt.student_id != student_id:
+        # One round trip for everything a save needs: the attempt, its exam, the
+        # question's entry on the exam (taken from here, not from the client) and
+        # any answer already saved. Autosaves are the busiest request in an exam,
+        # so each extra query here costs a connection for longer.
+        row = session.exec(
+            select(AttemptModel, ExamModel, ExamItem, ResponseModel)
+            .outerjoin(ExamModel, col(ExamModel.id) == AttemptModel.exam_id)
+            .outerjoin(ExamItem, and_(
+                col(ExamItem.exam_id) == AttemptModel.exam_id, col(ExamItem.item_id) == payload.item_id,
+            ))
+            .outerjoin(ResponseModel, and_(
+                col(ResponseModel.attempt_id) == AttemptModel.id, col(ResponseModel.item_id) == payload.item_id,
+            ))
+            .where(AttemptModel.id == attempt_id)
+        ).first()
+        if row is None or row[0].student_id != student_id:
             raise HTTPException(status_code=404, detail="Attempt not found.")
-        exam = session.get(ExamModel, attempt.exam_id)
+        attempt: AttemptModel = row[0]
+        exam: ExamModel | None = row[1]
+        exam_item: ExamItem | None = row[2]
+        existing: ResponseModel | None = row[3]
         if exam is None:
             raise HTTPException(status_code=404, detail="Exam not found.")
-
-        # The question must be on this exam; its exam entry comes from here,
-        # not from the client.
-        exam_item: ExamItem | None = session.exec(
-            select(ExamItem).where(ExamItem.exam_id == attempt.exam_id, ExamItem.item_id == payload.item_id)
-        ).first()
 
         now = datetime.now(timezone.utc)
         deadline = AttemptService._deadline(attempt, exam)
@@ -422,13 +433,7 @@ class AttemptService:
         if exam_item is None:
             raise HTTPException(status_code=422, detail="This question isn't part of the exam.")
 
-        existing = session.exec(
-            select(ResponseModel).where(
-                ResponseModel.attempt_id == attempt_id,
-                ResponseModel.item_id == payload.item_id,
-            )
-        ).first()
-
+        # Every field is set here (none by the database), so nothing is re-read after saving.
         if existing:
             existing.answer = payload.answer
             existing.time_spent_seconds = payload.time_spent_seconds
@@ -436,7 +441,6 @@ class AttemptService:
             existing.updated_at = now
             session.add(existing)
             session.commit()
-            session.refresh(existing)
             return existing
 
         response = ResponseModel(
@@ -450,7 +454,6 @@ class AttemptService:
         )
         session.add(response)
         session.commit()
-        session.refresh(response)
         return response
 
     @staticmethod
@@ -687,13 +690,26 @@ class AttemptService:
 
     @staticmethod
     def get_attempt(session: Session, attempt_id: UUID, user_id: UUID) -> AttemptModel:
-        attempt = session.exec(
-            select(AttemptModel).where(AttemptModel.id == attempt_id)
+        attempt, _ = AttemptService.get_attempt_with_exam(session, attempt_id, user_id)
+        return attempt
+
+    @staticmethod
+    def get_attempt_with_exam(
+        session: Session, attempt_id: UUID, user_id: UUID,
+    ) -> tuple[AttemptModel, ExamModel | None]:
+        """The candidate's attempt and its exam in one query, expiry enforced."""
+        row = session.exec(
+            select(AttemptModel, ExamModel)
+            .outerjoin(ExamModel, col(ExamModel.id) == AttemptModel.exam_id)
+            .where(AttemptModel.id == attempt_id)
         ).first()
-        if not attempt or attempt.student_id != user_id:
+        if row is None or row[0].student_id != user_id:
             raise HTTPException(status_code=404, detail="Attempt not found.")
-        return AttemptService._enforce_time_limit(session, attempt)
-        # return attempt
+        attempt: AttemptModel = row[0]
+        exam: ExamModel | None = row[1]
+        if exam is not None:
+            attempt = AttemptService._enforce_time_limit_new(session, attempt, exam)
+        return attempt, exam
 
     @staticmethod
     def get_attempt_status(
@@ -1726,12 +1742,15 @@ class AttemptService:
 
 
     @staticmethod
-    def _to_attempt_read(session: Session, attempt: AttemptModel, for_student: bool = False) -> AttemptRead:
+    def _to_attempt_read(
+        session: Session, attempt: AttemptModel, for_student: bool = False, exam: ExamModel | None = None,
+    ) -> AttemptRead:
         """
         for_student: the candidate's own view. If the exam doesn't show results,
-        scores and pass/fail are left out.
+        scores and pass/fail are left out. Pass `exam` when it's already loaded.
         """
-        exam = session.exec(select(ExamModel).where(ExamModel.id == attempt.exam_id)).first()
+        if exam is None or exam.id != attempt.exam_id:
+            exam = session.exec(select(ExamModel).where(ExamModel.id == attempt.exam_id)).first()
         show_result: bool = (bool(exam.show_result_immediately) if exam else True) or attempt.practice
         hide: bool = for_student and not show_result
         now = datetime.now(timezone.utc)

@@ -73,9 +73,8 @@ def get_attempt(
     session: SessionDep,
     current_user: CurrentUser = Depends(get_current_user),
 ):
-    attempt = AttemptService.get_attempt(session, attempt_id, current_user.id)
-    # return AttemptRead.model_validate(attempt, from_attributes=True)
-    return AttemptService._to_attempt_read(session, attempt, for_student=True)
+    attempt, exam = AttemptService.get_attempt_with_exam(session, attempt_id, current_user.id)
+    return AttemptService._to_attempt_read(session, attempt, for_student=True, exam=exam)
 
 
 ''' SAVE RESPONSE 💾 '''

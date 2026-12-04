@@ -57,9 +57,9 @@ class PostgresDatabase(IDatabase):
         self._engine: Engine = create_engine(
             DATABASE_URL,
             echo=False,               # was True: logs every answer payload
-            pool_size=10,
-            max_overflow=5,           # max 15 per process
-            pool_timeout=10,
+            pool_size=settings.DB_POOL_SIZE,
+            max_overflow=settings.DB_MAX_OVERFLOW,
+            pool_timeout=settings.DB_POOL_TIMEOUT,
             pool_pre_ping=True,
             pool_recycle=900,
             use_native_hstore=False,  # skips the hstore OID query on connect
