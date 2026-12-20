@@ -164,7 +164,7 @@ class DesignField(BaseModel):
     weight: Literal[400, 700] = 400
     align: Literal["left", "center", "right"] = "center"
     index: int = Field(default=0, ge=0, le=2)   # which signatory, for signatory / signature
-    text: str | None = Field(default=None, max_length=120)   # custom text
+    text: str | None = Field(default=None, max_length=400)   # your own text; may hold {short codes} and line breaks
 
 
 class UploadedArt(BaseModel):

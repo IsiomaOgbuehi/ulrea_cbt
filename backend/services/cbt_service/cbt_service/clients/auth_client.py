@@ -594,7 +594,11 @@ class AuthClient:
     #         raise RuntimeError("Could not verify students with auth service.") from exc
 
 
-    async def filter_student_ids(self, student_ids: list[UUID], org_id: UUID) -> list[UUID]:
+    async def filter_student_ids(
+        self, student_ids: list[UUID], org_id: UUID, include_pending: bool = False,
+    ) -> list[UUID]:
+        """The ones that are students of org_id: active, or also not yet signed in
+        for the first time (pending) with include_pending."""
         unique_ids: list[UUID] = list(dict.fromkeys(student_ids))
         if not unique_ids:
             return []
@@ -602,7 +606,7 @@ class AuthClient:
         try:
             response: httpx.Response = await get_http_client().post(
                 f"{self.base_url}/api/v1/internal/students/filter",
-                json={"user_ids": [str(i) for i in unique_ids], "org_id": str(org_id)},
+                json={"user_ids": [str(i) for i in unique_ids], "org_id": str(org_id), "include_pending": include_pending},
                 headers={"X-Internal-Secret": settings.INTERNAL_SECRET},
                 timeout=self.REQUEST_TIMEOUT_SECONDS,
             )

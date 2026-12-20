@@ -30,7 +30,7 @@ def fakes(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     async def org(self: Any, org_id: UUID) -> dict[str, str | None]:
         return {"name": "Greenfield Model College", "logo_url": None}
 
-    async def known(self: Any, ids: list[UUID], org_id: UUID) -> list[UUID]:
+    async def known(self: Any, ids: list[UUID], org_id: UUID, include_pending: bool = False) -> list[UUID]:
         return [i for i in ids if i == STUDENT_ID]
 
     async def send(self: Any, messages: list[dict[str, str | None]]) -> int:

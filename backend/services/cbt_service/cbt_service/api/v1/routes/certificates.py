@@ -207,8 +207,10 @@ async def reissue_certificate(
     exam_id, student_id, org_id, old_id = old.exam_id, old.student_id, old.org_id, old.id
     old_design: dict[str, str] = (old.snapshot or {}).get("design") or {}
     old_template: str | None = old_design.get("template")
+    typed: dict[str, str | None] = (old.snapshot or {}).get("typed") or {}
     award = AwardRequest(
-        title=old.title, reason=old.reason or old.title, student_ids=[old.student_id],
+        title=typed.get("title") or old.title, reason=typed.get("reason") or old.reason or old.title,
+        student_ids=[old.student_id],
         template=old_template if old_template in ("classic", "modern", "minimal") else None,  # type: ignore[arg-type]
         design_id=UUID(old_design["design_id"]) if old_design.get("design_id") else None,
     ) if exam_id is None else None
@@ -333,7 +335,7 @@ async def issue_awards(
 ) -> IssueResult:
     """Certificates not tied to an exam: a prize, service, attendance... Each student gets their own ID."""
     wanted = list(dict.fromkeys(payload.student_ids))
-    students = await AuthClient(redis_module.redis_client).filter_student_ids(wanted, current_user.org_id)
+    students = await AuthClient(redis_module.redis_client).filter_student_ids(wanted, current_user.org_id, include_pending=True)
     if not students:
         raise HTTPException(status_code=422, detail="None of these are students of your organisation.")
     if payload.design_id is not None:

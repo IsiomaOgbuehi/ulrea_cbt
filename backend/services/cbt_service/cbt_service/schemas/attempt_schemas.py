@@ -26,6 +26,27 @@ class SaveResponseRequest(BaseModel):
     is_flagged: bool = False
 
 
+class BatchAnswer(BaseModel):
+    """One answer in a batch. The question's exam entry is looked up on the server."""
+    item_id: UUID
+    exam_item_id: UUID | None = None
+    answer: list[Annotated[str, Field(max_length=100_000)]] | None = Field(default=None, max_length=20)
+    time_spent_seconds: int = Field(default=0, ge=0, le=86_400)
+    is_flagged: bool = False
+
+
+class BatchSaveRequest(BaseModel):
+    """The answers changed since the last save (or all of them, now and then)."""
+    answers: list[BatchAnswer] = Field(min_length=1, max_length=300)
+
+
+class BatchSaveResult(BaseModel):
+    saved: int                      # accepted (written, or buffered to be written within seconds)
+    held_for_review: int = 0        # arrived after time ran out: kept for staff, not scored
+    rejected: list[UUID] = []       # not questions on this exam
+    status: AttemptStatus           # "started" while the attempt is open
+
+
 class SubmitAttemptRequest(BaseModel):
     attempt_id: UUID
 

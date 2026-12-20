@@ -31,6 +31,9 @@ from cbt_service.services.exam_service import ExamService, _log
 from cbt_service.services.paging import page_of, total_pages
 from sqlmodel.sql.expression import SelectOfScalar
 from cbt_service.database.models.attempt import AttemptModel, LateResponseModel, ResponseModel
+from cbt_service.services.live import buffer as answer_buffer
+from cbt_service.services.live import content as live_content
+from cbt_service.services.live.cache import LiveAttempt, build as build_live, generation
 
 from cbt_service.schemas.attempt_schemas import (
     AttemptDetailRead,
@@ -47,6 +50,8 @@ from cbt_service.schemas.attempt_schemas import (
     ResetAttemptRequest,
     StartAttemptRequest,
     SaveResponseRequest,
+    BatchAnswer,
+    BatchSaveResult,
     ManualReviewRequest,
     AttemptRead,
     AttemptStatusRead,
@@ -387,18 +392,29 @@ class AttemptService:
         answer that arrives within LATE_WINDOW (held up by the connection) is
         kept as a late answer for staff to decide on; it doesn't change the score.
         """
-        attempt = session.get(AttemptModel, attempt_id)
-        if attempt is None or attempt.student_id != student_id:
+        # One round trip for everything a save needs: the attempt, its exam, the
+        # question's entry on the exam (taken from here, not from the client) and
+        # any answer already saved. Autosaves are the busiest request in an exam,
+        # so each extra query here costs a connection for longer.
+        row = session.exec(
+            select(AttemptModel, ExamModel, ExamItem, ResponseModel)
+            .outerjoin(ExamModel, col(ExamModel.id) == AttemptModel.exam_id)
+            .outerjoin(ExamItem, and_(
+                col(ExamItem.exam_id) == AttemptModel.exam_id, col(ExamItem.item_id) == payload.item_id,
+            ))
+            .outerjoin(ResponseModel, and_(
+                col(ResponseModel.attempt_id) == AttemptModel.id, col(ResponseModel.item_id) == payload.item_id,
+            ))
+            .where(AttemptModel.id == attempt_id)
+        ).first()
+        if row is None or row[0].student_id != student_id:
             raise HTTPException(status_code=404, detail="Attempt not found.")
-        exam = session.get(ExamModel, attempt.exam_id)
+        attempt: AttemptModel = row[0]
+        exam: ExamModel | None = row[1]
+        exam_item: ExamItem | None = row[2]
+        existing: ResponseModel | None = row[3]
         if exam is None:
             raise HTTPException(status_code=404, detail="Exam not found.")
-
-        # The question must be on this exam; its exam entry comes from here,
-        # not from the client.
-        exam_item: ExamItem | None = session.exec(
-            select(ExamItem).where(ExamItem.exam_id == attempt.exam_id, ExamItem.item_id == payload.item_id)
-        ).first()
 
         now = datetime.now(timezone.utc)
         deadline = AttemptService._deadline(attempt, exam)
@@ -422,13 +438,7 @@ class AttemptService:
         if exam_item is None:
             raise HTTPException(status_code=422, detail="This question isn't part of the exam.")
 
-        existing = session.exec(
-            select(ResponseModel).where(
-                ResponseModel.attempt_id == attempt_id,
-                ResponseModel.item_id == payload.item_id,
-            )
-        ).first()
-
+        # Every field is set here (none by the database), so nothing is re-read after saving.
         if existing:
             existing.answer = payload.answer
             existing.time_spent_seconds = payload.time_spent_seconds
@@ -436,7 +446,6 @@ class AttemptService:
             existing.updated_at = now
             session.add(existing)
             session.commit()
-            session.refresh(existing)
             return existing
 
         response = ResponseModel(
@@ -450,8 +459,169 @@ class AttemptService:
         )
         session.add(response)
         session.commit()
-        session.refresh(response)
         return response
+
+    # ------------------------------------------------------------ buffered answers (Redis -> database)
+
+    @staticmethod
+    def _responses_by_item(
+        session: Session, attempt_ids: list[UUID], item_ids: list[UUID],
+    ) -> dict[tuple[UUID, UUID], ResponseModel]:
+        if not attempt_ids or not item_ids:
+            return {}
+        rows = session.exec(
+            select(ResponseModel).where(
+                col(ResponseModel.attempt_id).in_(attempt_ids), col(ResponseModel.item_id).in_(list(set(item_ids))),
+            )
+        ).all()
+        return {(r.attempt_id, r.item_id): r for r in rows}
+
+    @staticmethod
+    def _apply_buffered(
+        session: Session, attempt: AttemptModel, entries: list[answer_buffer.Entry],
+        existing: dict[tuple[UUID, UUID], ResponseModel],
+    ) -> int:
+        """Write buffered answers to an open attempt (no commit). Newer answers
+        only, and only from this run of the attempt. Returns how many changed."""
+        gen: int = generation(AttemptService._aware(attempt.started_at))
+        changed = 0
+        for e in entries:
+            if int(e.get("gen", 0)) != gen:
+                continue                          # from before a reset or retake
+            item_id, exam_item_id = UUID(str(e["item_id"])), UUID(str(e["exam_item_id"]))
+            at: datetime = datetime.fromtimestamp(int(e["at"]) / 1000, tz=timezone.utc)
+            row = existing.get((attempt.id, item_id))
+            if row is not None:
+                if AttemptService._aware(row.updated_at) >= at:
+                    continue                      # something newer is already saved
+                row.answer, row.time_spent_seconds = e.get("answer"), int(e.get("time_spent_seconds") or 0)
+                row.is_flagged, row.updated_at = bool(e.get("is_flagged")), at
+            else:
+                row = ResponseModel(
+                    attempt_id=attempt.id, item_id=item_id, exam_item_id=exam_item_id, org_id=attempt.org_id,
+                    answer=e.get("answer"), time_spent_seconds=int(e.get("time_spent_seconds") or 0),
+                    is_flagged=bool(e.get("is_flagged")), answered_at=at, updated_at=at,
+                )
+                existing[(attempt.id, item_id)] = row
+            session.add(row)
+            changed += 1
+        return changed
+
+    @staticmethod
+    def write_buffered(session: Session, batches: answer_buffer.Batches) -> int:
+        """Write a round of buffered answers for many attempts: one transaction
+        for every open attempt. Answers for attempts closed in the meantime are
+        kept as late answers when time ran out (as a late save is), else dropped."""
+        if not batches:
+            return 0
+        ids = list(batches)
+        rows = session.exec(
+            select(AttemptModel, ExamModel)
+            .outerjoin(ExamModel, col(ExamModel.id) == AttemptModel.exam_id)
+            .where(col(AttemptModel.id).in_(ids))
+        ).all()
+        found: dict[UUID, tuple[AttemptModel, ExamModel | None]] = {a.id: (a, e) for a, e in rows}
+        existing = AttemptService._responses_by_item(
+            session, list(found), [UUID(str(e["item_id"])) for es in batches.values() for e in es],
+        )
+        written = 0
+        leftovers: list[tuple[AttemptModel, ExamModel, answer_buffer.Entry]] = []
+        for attempt_id, entries in batches.items():
+            pair = found.get(attempt_id)
+            if pair is None:
+                continue                          # attempt deleted
+            attempt, exam = pair
+            if attempt.status == AttemptStatus.STARTED:
+                written += AttemptService._apply_buffered(session, attempt, entries, existing)
+            elif exam is not None:
+                gen = generation(AttemptService._aware(attempt.started_at))
+                leftovers.extend((attempt, exam, e) for e in entries if int(e.get("gen", 0)) == gen)
+        session.commit()
+        for attempt, exam, e in leftovers:
+            deadline = AttemptService._deadline(attempt, exam)
+            at = datetime.fromtimestamp(int(e["at"]) / 1000, tz=timezone.utc)
+            closed_by_time = (
+                deadline is not None and attempt.status in (AttemptStatus.SUBMITTED, AttemptStatus.SCORED)
+                and attempt.submitted_at is not None
+                and AttemptService._aware(attempt.submitted_at) >= deadline - CLOCK_SLACK
+            )
+            exam_item = session.get(ExamItem, UUID(str(e["exam_item_id"])))
+            if exam_item is None or not closed_by_time or deadline is None or at > deadline + LATE_WINDOW:
+                continue
+            AttemptService._keep_late_answer(session, attempt, exam_item, SaveResponseRequest(
+                item_id=exam_item.item_id, exam_item_id=exam_item.id, answer=e.get("answer"),
+                time_spent_seconds=int(e.get("time_spent_seconds") or 0), is_flagged=bool(e.get("is_flagged")),
+            ), max(at, deadline), deadline)
+        return written
+
+    @staticmethod
+    def save_responses_batch(
+        session: Session, attempt_id: UUID, student_id: UUID, answers: list[BatchAnswer],
+    ) -> BatchSaveResult:
+        """Save several answers straight to the database (when Redis isn't used),
+        or near/after the deadline, where each answer follows save_response()'s rules."""
+        attempt, exam = AttemptService.get_attempt_with_exam(session, attempt_id, student_id)
+        if exam is None:
+            raise HTTPException(status_code=404, detail="Exam not found.")
+        latest: dict[UUID, BatchAnswer] = {a.item_id: a for a in answers}      # last one per question wins
+        if attempt.status != AttemptStatus.STARTED:
+            return AttemptService._save_one_by_one(session, attempt_id, student_id, list(latest.values()))
+        exam_items: dict[UUID, ExamItem] = {
+            ei.item_id: ei for ei in session.exec(
+                select(ExamItem).where(ExamItem.exam_id == exam.id, col(ExamItem.item_id).in_(list(latest)))
+            ).all()
+        }
+        existing = AttemptService._responses_by_item(session, [attempt.id], list(exam_items))
+        now = datetime.now(timezone.utc)
+        rejected: list[UUID] = [i for i in latest if i not in exam_items]
+        saved = 0
+        for item_id, a in latest.items():
+            ei = exam_items.get(item_id)
+            if ei is None:
+                continue
+            row = existing.get((attempt.id, item_id)) or ResponseModel(
+                attempt_id=attempt.id, item_id=item_id, exam_item_id=ei.id, org_id=attempt.org_id,
+                answered_at=now,
+            )
+            row.answer, row.time_spent_seconds, row.is_flagged, row.updated_at = (
+                a.answer, a.time_spent_seconds, a.is_flagged, now,
+            )
+            session.add(row)
+            saved += 1
+        session.commit()
+        return BatchSaveResult(saved=saved, rejected=rejected, status=attempt.status)
+
+    @staticmethod
+    def _save_one_by_one(
+        session: Session, attempt_id: UUID, student_id: UUID, answers: list[BatchAnswer],
+    ) -> BatchSaveResult:
+        """A closed attempt: each answer is kept for review if it's within the late window, else refused."""
+        saved = held = 0
+        rejected: list[UUID] = []
+        status: AttemptStatus = AttemptStatus.SUBMITTED
+        for a in answers:
+            try:
+                result = AttemptService.save_response(session, attempt_id, SaveResponseRequest(
+                    item_id=a.item_id, exam_item_id=a.exam_item_id or a.item_id, answer=a.answer,
+                    time_spent_seconds=a.time_spent_seconds, is_flagged=a.is_flagged,
+                ), student_id)
+            except HTTPException as e:
+                if e.status_code == 422:
+                    rejected.append(a.item_id)
+                    continue
+                if e.status_code == 409:
+                    detail = e.detail if isinstance(e.detail, dict) else {}
+                    status = AttemptStatus(str(detail.get("status") or "submitted"))
+                    continue
+                raise
+            if isinstance(result, LateResponseModel):
+                held += 1
+            else:
+                saved += 1
+        attempt = session.get(AttemptModel, attempt_id)
+        if attempt is not None:
+            status = attempt.status
+        return BatchSaveResult(saved=saved, held_for_review=held, rejected=rejected, status=status)
 
     @staticmethod
     def _keep_late_answer(
@@ -687,13 +857,26 @@ class AttemptService:
 
     @staticmethod
     def get_attempt(session: Session, attempt_id: UUID, user_id: UUID) -> AttemptModel:
-        attempt = session.exec(
-            select(AttemptModel).where(AttemptModel.id == attempt_id)
+        attempt, _ = AttemptService.get_attempt_with_exam(session, attempt_id, user_id)
+        return attempt
+
+    @staticmethod
+    def get_attempt_with_exam(
+        session: Session, attempt_id: UUID, user_id: UUID,
+    ) -> tuple[AttemptModel, ExamModel | None]:
+        """The candidate's attempt and its exam in one query, expiry enforced."""
+        row = session.exec(
+            select(AttemptModel, ExamModel)
+            .outerjoin(ExamModel, col(ExamModel.id) == AttemptModel.exam_id)
+            .where(AttemptModel.id == attempt_id)
         ).first()
-        if not attempt or attempt.student_id != user_id:
+        if row is None or row[0].student_id != user_id:
             raise HTTPException(status_code=404, detail="Attempt not found.")
-        return AttemptService._enforce_time_limit(session, attempt)
-        # return attempt
+        attempt: AttemptModel = row[0]
+        exam: ExamModel | None = row[1]
+        if exam is not None:
+            attempt = AttemptService._enforce_time_limit_new(session, attempt, exam)
+        return attempt, exam
 
     @staticmethod
     def get_attempt_status(
@@ -701,10 +884,18 @@ class AttemptService:
     ) -> AttemptStatusRead:
         """
         Heartbeat poll. Loads the attempt, its exam and the live violation
-        count in ONE query (previously 5 round trips, 3 of them for the same
-        exam row). Still enforces expiry: an attempt past its deadline is
-        auto-submitted, exactly as get_attempt() does.
+        count in ONE query. Still enforces expiry: an attempt past its deadline
+        is auto-submitted, exactly as get_attempt() does.
         """
+        return AttemptService.status_and_live(session, attempt_id, student_id, "")[0]
+
+    @staticmethod
+    def status_and_live(
+        session: Session, attempt_id: UUID, student_id: UUID, version: str,
+    ) -> tuple[AttemptStatusRead, LiveAttempt]:
+        """The status poll from the database (expiry enforced), and the copy of
+        the attempt's live state to cache. One query (plus the auto-submit's
+        writes if time has just run out)."""
         # Violations count for this attempt, computed inside the same query.
         # (Inline rather than ViolationService._count_violations to avoid a
         # circular import: violation_service imports this module.)
@@ -718,7 +909,6 @@ class AttemptService:
             .correlate(AttemptModel)
             .scalar_subquery()
         )
-
         row = session.exec(
             select(AttemptModel, ExamModel, violation_count)
             .outerjoin(ExamModel, col(ExamModel.id) == AttemptModel.exam_id)
@@ -729,17 +919,14 @@ class AttemptService:
         ).first()
         if row is None:
             raise HTTPException(status_code=404, detail="Attempt not found.")
-
         attempt: AttemptModel = row[0]
         exam: ExamModel | None = row[1]
         count: int = row[2]
-
         if exam is not None:
             # Only writes (auto-submit) when the deadline has passed.
             attempt = AttemptService._enforce_time_limit_new(session, attempt, exam)
-
         read: AttemptRead = AttemptService._to_attempt_read_new(attempt, exam)
-        return AttemptStatusRead(
+        status = AttemptStatusRead(
             status=attempt.status,
             remaining_seconds=read.remaining_seconds,
             violation_count=count,
@@ -747,6 +934,18 @@ class AttemptService:
             server_time=read.server_time,
             clock_started=read.clock_started,
         )
+        deadline = AttemptService._deadline(attempt, exam) if exam else None
+        stopped_for = read.remaining_seconds if deadline is None else 0
+        return status, build_live(attempt, exam, count, version, deadline, stopped_for, bool(read.clock_started))
+
+    @staticmethod
+    def exam_item_map(session: Session, exam_id: UUID) -> dict[str, str]:
+        """item id -> exam item id, for checking which answers belong to the exam."""
+        return {
+            str(item_id): str(exam_item_id) for item_id, exam_item_id in session.exec(
+                select(ExamItem.item_id, ExamItem.id).where(ExamItem.exam_id == exam_id)
+            ).all()
+        }
 
     @staticmethod
     def get_responses(session: Session, attempt_id: UUID, user_id: UUID) -> list[ResponseModel]:
@@ -758,18 +957,33 @@ class AttemptService:
 
 
     @staticmethod
-    def responses_for_student(session: Session, attempt_id: UUID, user_id: UUID) -> list[ResponseRead]:
-        """The candidate's saved answers; marks left out unless the exam shows results."""
-        attempt = AttemptService.get_attempt(session, attempt_id, user_id)
-        exam = session.get(ExamModel, attempt.exam_id)
+    def responses_for_student(
+        session: Session, attempt_id: UUID, user_id: UUID, with_buffered: bool = False,
+    ) -> list[ResponseRead]:
+        """The candidate's saved answers; marks left out unless the exam shows results.
+        with_buffered: include answers received but not yet written from Redis (for
+        restoring the exam page after a reload)."""
+        attempt, exam = AttemptService.get_attempt_with_exam(session, attempt_id, user_id)
         hide: bool = exam is not None and not exam.show_result_immediately and not attempt.practice
-        out: list[ResponseRead] = []
+        out: dict[UUID, ResponseRead] = {}
         for r in session.exec(select(ResponseModel).where(ResponseModel.attempt_id == attempt_id)).all():
             read = ResponseRead.model_validate(r, from_attributes=True)
             if hide:
                 read.is_correct = read.marks_awarded = read.review_notes = None
-            out.append(read)
-        return out
+            out[r.item_id] = read
+        if with_buffered and attempt.status == AttemptStatus.STARTED:
+            gen = generation(AttemptService._aware(attempt.started_at))
+            for e in answer_buffer.pending_sync(attempt_id).values():
+                if int(e.get("gen", 0)) != gen:
+                    continue
+                item_id = UUID(str(e["item_id"]))
+                current = out.get(item_id)
+                out[item_id] = ResponseRead(
+                    id=current.id if current else uuid4(), attempt_id=attempt_id, item_id=item_id,
+                    answer=e.get("answer"), time_spent_seconds=int(e.get("time_spent_seconds") or 0),
+                    is_flagged=bool(e.get("is_flagged")), is_correct=None, marks_awarded=None,
+                )
+        return list(out.values())
 
     @staticmethod
     def review_for_student(session: Session, attempt_id: UUID, user_id: UUID) -> AttemptReviewRead:
@@ -835,42 +1049,23 @@ class AttemptService:
         )
 
     @staticmethod
-    def get_exam_content(session: Session, attempt_id: UUID, student_id: UUID) -> AttemptExamRead:
-        attempt = AttemptService.get_attempt(session, attempt_id, student_id)
-
-        exam = session.exec(
-            select(ExamModel).where(ExamModel.id == attempt.exam_id)
-        ).first()
-        if not exam:
-            raise HTTPException(status_code=404, detail="Exam not found.")
-
-        sections_raw = ExamService.get_sections_with_items_internal(session, attempt.exam_id)
-
-        all_item_ids = [
-            item.item_id
-            for section in sections_raw
-            for item in section.items
-        ]
-
-        # item_bank_client = ItemBankClient()
-        # items_by_id = await item_bank_client.get_items_for_display(all_item_ids)
-        items = ItemService.get_by_ids_for_display(session, all_item_ids)
-        # items_by_id = [ItemForDisplayRead.model_validate(i, from_attributes=True) for i in items]
+    def _exam_sections(session: Session, exam_id: UUID) -> list[AttemptSectionRead]:
+        """The exam's sections and questions, in order, without answers (cacheable: the same for everyone)."""
+        sections_raw = ExamService.get_sections_with_items_internal(session, exam_id)
+        all_item_ids = [item.item_id for section in sections_raw for item in section.items]
         items_by_id = {
             item.id: ItemForDisplayRead.model_validate(item, from_attributes=True).model_dump()
-            for item in items
+            for item in ItemService.get_by_ids_for_display(session, all_item_ids)
         }
-
-        sections = []
+        out: list[AttemptSectionRead] = []
         for section in sections_raw:
-            items = []
+            items: list[AttemptItemRead] = []
             for exam_item in section.items:
-                item_id = exam_item.item_id
-                content = items_by_id.get(item_id)
-                if content is None:
+                content = items_by_id.get(exam_item.item_id)
+                if content is None or exam_item.id is None:
                     continue
                 items.append(AttemptItemRead(
-                    id=item_id,
+                    id=exam_item.item_id,
                     exam_item_id=exam_item.id,
                     question_text=content["question_text"],
                     item_type=content["item_type"],
@@ -878,17 +1073,24 @@ class AttemptService:
                     marks=exam_item.marks,
                     word_limit=content.get("word_limit"),
                 ))
+            out.append(AttemptSectionRead(id=section.id, title=section.title, items=items))
+        return out
 
+    @staticmethod
+    def get_exam_content(session: Session, attempt_id: UUID, student_id: UUID) -> AttemptExamRead:
+        attempt, found = AttemptService.get_attempt_with_exam(session, attempt_id, student_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Exam not found.")
+        exam: ExamModel = found
+
+        sections: list[AttemptSectionRead] = []
+        for section in live_content.sections(exam.id, lambda: AttemptService._exam_sections(session, exam.id)):
+            items = list(section.items)
             if exam.shuffle_options:
                 items = AttemptService._shuffle_options(items, attempt_id)
             if exam.shuffle_questions:
                 items = AttemptService._shuffle_items(items, attempt_id, section.id)
-
-            sections.append(AttemptSectionRead(
-                id=section.id,
-                title=section.title,
-                items=items,
-            ))
+            sections.append(AttemptSectionRead(id=section.id, title=section.title, items=items))
 
         if exam.shuffle_questions:
             sections = AttemptService._shuffle_sections(sections, attempt_id)
@@ -1645,6 +1847,12 @@ class AttemptService:
         lazy time-expiry auto-submit, and violation-triggered termination —
         all three score identically; only the resulting status differs.
         """
+        # Answers still buffered in Redis are part of the attempt: write them first.
+        buffered, buffered_key = answer_buffer.take_sync(attempt.id)
+        if buffered and attempt.status == AttemptStatus.STARTED:
+            AttemptService._apply_buffered(session, attempt, buffered, AttemptService._responses_by_item(
+                session, [attempt.id], [UUID(str(e["item_id"])) for e in buffered],
+            ))
         responses = session.exec(
             select(ResponseModel).where(ResponseModel.attempt_id == attempt.id)
         ).all()
@@ -1692,6 +1900,7 @@ class AttemptService:
         if attempt.practice:
             _record_practice(session, attempt)
         session.commit()
+        answer_buffer.ack_sync(buffered_key)
         session.refresh(attempt)
         return attempt
 
@@ -1726,12 +1935,15 @@ class AttemptService:
 
 
     @staticmethod
-    def _to_attempt_read(session: Session, attempt: AttemptModel, for_student: bool = False) -> AttemptRead:
+    def _to_attempt_read(
+        session: Session, attempt: AttemptModel, for_student: bool = False, exam: ExamModel | None = None,
+    ) -> AttemptRead:
         """
         for_student: the candidate's own view. If the exam doesn't show results,
-        scores and pass/fail are left out.
+        scores and pass/fail are left out. Pass `exam` when it's already loaded.
         """
-        exam = session.exec(select(ExamModel).where(ExamModel.id == attempt.exam_id)).first()
+        if exam is None or exam.id != attempt.exam_id:
+            exam = session.exec(select(ExamModel).where(ExamModel.id == attempt.exam_id)).first()
         show_result: bool = (bool(exam.show_result_immediately) if exam else True) or attempt.practice
         hide: bool = for_student and not show_result
         now = datetime.now(timezone.utc)

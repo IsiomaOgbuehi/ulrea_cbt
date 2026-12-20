@@ -1,3 +1,6 @@
+import logging
+from dataclasses import replace
+from datetime import datetime, timezone
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -36,6 +39,16 @@ from cbt_service.database.models.attempt import ResponseModel
 from sqlmodel import col, func, select
 from cbt_service.core.permissions import P
 from cbt_service.dependencies import require_candidate_or, require_permission, require_staff
+from cbt_service.schemas.attempt_schemas import BatchSaveRequest, BatchSaveResult
+from redis.asyncio import Redis
+
+from cbt_service.services.live import buffer as answer_buffer
+from cbt_service.services.live import cache as live_cache
+from cbt_service.services.live.runtime import live_redis, start_wait_seconds
+
+log = logging.getLogger(__name__)
+# Answers this close to the deadline go to the database, where late answers are judged exactly.
+DEADLINE_SLACK_SECONDS: float = 3.0
 
 router = APIRouter(prefix="/attempts", tags=["attempts"])
 
@@ -56,6 +69,14 @@ async def start_attempt(
     )
     if not resuming:
         await release_connection(session)       # don't hold a DB connection while asking auth
+        wait = await start_wait_seconds(payload.exam_id)
+        if wait:
+            # The waiting room: too many starting this second. The exam clock only
+            # starts once the questions load, so waiting costs no exam time.
+            raise HTTPException(
+                status_code=429, detail="Lots of candidates are starting. You'll be in shortly.",
+                headers={"Retry-After": str(wait)},
+            )
         allowed, reason = await AuthClient(redis_client).exam_starts_allowed(current_user.org_id)
         if not allowed:
             raise HTTPException(status_code=403, detail=reason or "New exams can't be started right now.")
@@ -73,9 +94,8 @@ def get_attempt(
     session: SessionDep,
     current_user: CurrentUser = Depends(get_current_user),
 ):
-    attempt = AttemptService.get_attempt(session, attempt_id, current_user.id)
-    # return AttemptRead.model_validate(attempt, from_attributes=True)
-    return AttemptService._to_attempt_read(session, attempt, for_student=True)
+    attempt, exam = AttemptService.get_attempt_with_exam(session, attempt_id, current_user.id)
+    return AttemptService._to_attempt_read(session, attempt, for_student=True, exam=exam)
 
 
 ''' SAVE RESPONSE 💾 '''
@@ -109,7 +129,7 @@ def get_responses(
     session: SessionDep,
     current_user: CurrentUser = Depends(get_current_user),
 ):
-    return AttemptService.responses_for_student(session, attempt_id, current_user.id)
+    return AttemptService.responses_for_student(session, attempt_id, current_user.id, with_buffered=True)
 
 
 ''' REVIEW MY ANSWERS (STUDENT) 🔎 '''
@@ -332,15 +352,109 @@ def give_extra_time(
 
 ''' ATTEMPT STATUS (HEARTBEAT) 💓 '''
 @router.get("/{attempt_id}/status", response_model=AttemptStatusRead)
-def get_attempt_status(
+async def get_attempt_status(
     attempt_id: UUID,
     session: SessionDep,
     current_user: CurrentUser = Depends(require_candidate_or(P.RESULTS_VIEW)),
 ) -> AttemptStatusRead:
-    """Lightweight poll: status, time left, and violation count. Enforces expiry."""
-    # Single query; checks ownership and auto-submits if time has run out.
-    return AttemptService.get_attempt_status(session, attempt_id, current_user.id)
+    """Lightweight poll: status, time left, and violation count. Enforces expiry.
+    Answered from Redis when it can be; the database is used when the cached
+    copy is missing or stale, when time has run out, or when Redis fails."""
+    redis = live_redis()
+    before: tuple[str | None, str | None] | None = None
+    if redis is not None:
+        try:
+            cached = await live_cache.read_attempt(redis, attempt_id)
+            now = live_cache.now()
+            if cached is not None and cached.student_id == str(current_user.id) and not cached.expired(now):
+                return AttemptStatusRead(
+                    status=cached.status,  # type: ignore[arg-type]
+                    remaining_seconds=cached.remaining(now), clock_started=cached.clock_started,
+                    violation_count=cached.violations, max_violations=cached.max_violations,
+                    server_time=datetime.now(timezone.utc),
+                )
+            before = await live_cache.versions_before_load(redis, attempt_id)
+        except Exception:
+            log.warning("Status cache unavailable; using the database", exc_info=True)
+            redis = None
+    read, live = await run_in_threadpool(AttemptService.status_and_live, session, attempt_id, current_user.id, "")
+    if redis is not None and before is not None:
+        await release_connection(session)
+        try:
+            ver = await live_cache.version_after_load(redis, live.exam_id, before)
+            await live_cache.store_attempt(redis, replace(live, version=ver))
+        except Exception:
+            log.warning("Couldn't cache attempt state", exc_info=True)
+    return read
 
+
+''' SAVE ANSWERS (BATCH) 💾 '''
+@router.post("/{attempt_id}/responses/batch", response_model=BatchSaveResult)
+async def save_responses_batch(
+    attempt_id: UUID,
+    payload: BatchSaveRequest,
+    session: SessionDep,
+    current_user: CurrentUser = Depends(get_current_user),
+) -> BatchSaveResult:
+    """
+    Save the answers changed since the last save, in one request. While the
+    attempt is open they're buffered in Redis and written to the database within
+    seconds (submitting writes them first). Close to or after the deadline, or
+    when Redis fails, they go straight to the database, where late answers are
+    kept for staff to review exactly as single saves are.
+    """
+    redis = live_redis()
+    if redis is not None:
+        try:
+            result = await _buffer_answers(redis, session, attempt_id, payload, current_user)
+            if result is not None:
+                return result
+        except HTTPException:
+            raise
+        except Exception:
+            log.warning("Answer buffer unavailable; saving to the database", exc_info=True)
+    return await run_in_threadpool(
+        AttemptService.save_responses_batch, session, attempt_id, current_user.id, payload.answers,
+    )
+
+
+async def _buffer_answers(
+    redis: Redis, session: SessionDep, attempt_id: UUID, payload: BatchSaveRequest,
+    current_user: CurrentUser,
+) -> BatchSaveResult | None:
+    """Buffer the answers; None when this save must go to the database instead."""
+    live = await live_cache.read_attempt(redis, attempt_id)
+    if live is None:
+        before = await live_cache.versions_before_load(redis, attempt_id)
+        _, live = await run_in_threadpool(AttemptService.status_and_live, session, attempt_id, current_user.id, "")
+        await release_connection(session)
+        live = replace(live, version=await live_cache.version_after_load(redis, live.exam_id, before))
+        await live_cache.store_attempt(redis, live)
+    if live.student_id != str(current_user.id):
+        raise HTTPException(status_code=404, detail="Attempt not found.")
+    if not live.open or live.expired(live_cache.now(), slack=DEADLINE_SLACK_SECONDS):
+        return None
+    exam_ver = await live_cache.exam_version(redis, live.exam_id)
+    items = await live_cache.read_exam_items(redis, live.exam_id, exam_ver)
+    if items is None:
+        items = await run_in_threadpool(AttemptService.exam_item_map, session, UUID(live.exam_id))
+        await release_connection(session)
+        await live_cache.store_exam_items(redis, live.exam_id, exam_ver, items)
+    at = answer_buffer.now_ms()
+    latest = {str(a.item_id): a for a in payload.answers}          # last one per question wins
+    entries: list[answer_buffer.Entry] = [
+        {
+            "item_id": item_id, "exam_item_id": items[item_id], "answer": a.answer,
+            "time_spent_seconds": a.time_spent_seconds, "is_flagged": a.is_flagged, "at": at, "gen": live.gen,
+        }
+        for item_id, a in latest.items() if item_id in items
+    ]
+    if entries:
+        await answer_buffer.put(redis, attempt_id, entries)
+    return BatchSaveResult(
+        saved=len(entries), rejected=[UUID(i) for i in latest if i not in items],
+        status=live.status,  # type: ignore[arg-type]
+    )
 
 
 @router.get("/{exam_id}/result/export")

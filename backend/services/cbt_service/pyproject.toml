@@ -26,6 +26,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "boto3-stubs[s3]>=1.40.0",  # S3Client types for Pylance
+    "fakeredis>=2.30,<3",       # in-memory Redis for the live-exam tests
 ]
 
 [tool.pytest.ini_options]

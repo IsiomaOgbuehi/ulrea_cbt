@@ -81,6 +81,17 @@ def mock_email():
 
 
 @pytest.fixture(autouse=True)
+def login_guard_redis():
+    """A fresh in-memory Redis for the sign-in lockout in every test, so wrong
+    passwords in one test never lock an account in another."""
+    import fakeredis
+    from auth.utility.security import login_guard
+    fake = fakeredis.FakeRedis(server=fakeredis.FakeServer(), decode_responses=True)
+    with patch.object(login_guard, "_client", fake), patch.object(login_guard, "_paused_until", 0.0):
+        yield fake
+
+
+@pytest.fixture(autouse=True)
 def mock_redis():
     store = {}
 

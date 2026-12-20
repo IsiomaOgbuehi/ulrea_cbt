@@ -77,7 +77,7 @@ def fake_auth(monkeypatch: pytest.MonkeyPatch) -> type[FakeAuth]:
     async def students_by_number(self: Any, org_id: UUID, wanted: list[str]) -> dict[str, tuple[UUID, str]]:
         return {n.lower(): (sid, "Test User") for sid, n in numbers.items() if n.lower() in {w.lower() for w in wanted}}
 
-    async def filter_student_ids(self: Any, ids: list[UUID], org_id: UUID) -> list[UUID]:
+    async def filter_student_ids(self: Any, ids: list[UUID], org_id: UUID, include_pending: bool = False) -> list[UUID]:
         return [i for i in ids if i in numbers]
 
     for name, fn in {
