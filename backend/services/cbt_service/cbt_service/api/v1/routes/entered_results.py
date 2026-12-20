@@ -28,7 +28,7 @@ EDIT = Depends(require_permission(P.TRANSCRIPTS_ISSUE))
 
 async def _student_of_org(student_id: UUID, org_id: UUID) -> None:
     """The student must be one of this organisation's students."""
-    found = await _client().filter_student_ids([student_id], org_id)
+    found = await _client().filter_student_ids([student_id], org_id, include_pending=True)
     if student_id not in found:
         raise HTTPException(status_code=404, detail="Student not found.")
 

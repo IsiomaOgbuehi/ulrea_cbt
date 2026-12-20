@@ -182,7 +182,7 @@ async def award_badge(
         raise HTTPException(status_code=409, detail="This badge is awarded automatically by its rule.")
     wanted: list[UUID] = list(dict.fromkeys(payload.student_ids))
     await release_connection(session)
-    students: list[UUID] = await AuthClient(redis_module.redis_client).filter_student_ids(wanted, user.org_id)
+    students: list[UUID] = await AuthClient(redis_module.redis_client).filter_student_ids(wanted, user.org_id, include_pending=True)
     scope = await _scope(user)
     if scope is not None:
         students = [s for s in students if s in scope]

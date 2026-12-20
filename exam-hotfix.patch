@@ -1,0 +1,247 @@
+diff --git a/backend/services/cbt_service/cbt_service/api/v1/routes/attempts.py b/backend/services/cbt_service/cbt_service/api/v1/routes/attempts.py
+index 4b8e121..10de330 100644
+--- a/backend/services/cbt_service/cbt_service/api/v1/routes/attempts.py
++++ b/backend/services/cbt_service/cbt_service/api/v1/routes/attempts.py
+@@ -73,9 +73,8 @@ def get_attempt(
+     session: SessionDep,
+     current_user: CurrentUser = Depends(get_current_user),
+ ):
+-    attempt = AttemptService.get_attempt(session, attempt_id, current_user.id)
+-    # return AttemptRead.model_validate(attempt, from_attributes=True)
+-    return AttemptService._to_attempt_read(session, attempt, for_student=True)
++    attempt, exam = AttemptService.get_attempt_with_exam(session, attempt_id, current_user.id)
++    return AttemptService._to_attempt_read(session, attempt, for_student=True, exam=exam)
+ 
+ 
+ ''' SAVE RESPONSE 💾 '''
+diff --git a/backend/services/cbt_service/cbt_service/core/settings.py b/backend/services/cbt_service/cbt_service/core/settings.py
+index b421db0..6c825b5 100644
+--- a/backend/services/cbt_service/cbt_service/core/settings.py
++++ b/backend/services/cbt_service/cbt_service/core/settings.py
+@@ -10,6 +10,15 @@ class Settings(BaseSettings):
+     ENVIRONMENT: str = "dev"
+ 
+     # Database
++    # Connections per process. During an exam every autosave and heartbeat needs
++    # one briefly; keep pool_size + max_overflow (x replicas) under the
++    # database's connection limit.
++    DB_POOL_SIZE: int = 10
++    DB_MAX_OVERFLOW: int = 5
++    # How long a request waits for a free connection before failing. Matches the
++    # web app's 30s request timeout, so a short database slowdown makes saves
++    # slower instead of failing them.
++    DB_POOL_TIMEOUT: int = 30
+     DATABASE_URL: str = "" #  "postgresql://admin:admin@localhost:5432/item_bank" # 
+ 
+     POSTGRES_SERVER: str | None = None
+diff --git a/backend/services/cbt_service/cbt_service/database/postgres_database.py b/backend/services/cbt_service/cbt_service/database/postgres_database.py
+index d63bdcb..1d76f51 100644
+--- a/backend/services/cbt_service/cbt_service/database/postgres_database.py
++++ b/backend/services/cbt_service/cbt_service/database/postgres_database.py
+@@ -57,9 +57,9 @@ class PostgresDatabase(IDatabase):
+         self._engine: Engine = create_engine(
+             DATABASE_URL,
+             echo=False,               # was True: logs every answer payload
+-            pool_size=10,
+-            max_overflow=5,           # max 15 per process
+-            pool_timeout=10,
++            pool_size=settings.DB_POOL_SIZE,
++            max_overflow=settings.DB_MAX_OVERFLOW,
++            pool_timeout=settings.DB_POOL_TIMEOUT,
+             pool_pre_ping=True,
+             pool_recycle=900,
+             use_native_hstore=False,  # skips the hstore OID query on connect
+diff --git a/backend/services/cbt_service/cbt_service/services/attempt_service.py b/backend/services/cbt_service/cbt_service/services/attempt_service.py
+index f7145b4..f96a603 100644
+--- a/backend/services/cbt_service/cbt_service/services/attempt_service.py
++++ b/backend/services/cbt_service/cbt_service/services/attempt_service.py
+@@ -387,19 +387,30 @@ class AttemptService:
+         answer that arrives within LATE_WINDOW (held up by the connection) is
+         kept as a late answer for staff to decide on; it doesn't change the score.
+         """
+-        attempt = session.get(AttemptModel, attempt_id)
+-        if attempt is None or attempt.student_id != student_id:
++        # One round trip for everything a save needs: the attempt, its exam, the
++        # question's entry on the exam (taken from here, not from the client) and
++        # any answer already saved. Autosaves are the busiest request in an exam,
++        # so each extra query here costs a connection for longer.
++        row = session.exec(
++            select(AttemptModel, ExamModel, ExamItem, ResponseModel)
++            .outerjoin(ExamModel, col(ExamModel.id) == AttemptModel.exam_id)
++            .outerjoin(ExamItem, and_(
++                col(ExamItem.exam_id) == AttemptModel.exam_id, col(ExamItem.item_id) == payload.item_id,
++            ))
++            .outerjoin(ResponseModel, and_(
++                col(ResponseModel.attempt_id) == AttemptModel.id, col(ResponseModel.item_id) == payload.item_id,
++            ))
++            .where(AttemptModel.id == attempt_id)
++        ).first()
++        if row is None or row[0].student_id != student_id:
+             raise HTTPException(status_code=404, detail="Attempt not found.")
+-        exam = session.get(ExamModel, attempt.exam_id)
++        attempt: AttemptModel = row[0]
++        exam: ExamModel | None = row[1]
++        exam_item: ExamItem | None = row[2]
++        existing: ResponseModel | None = row[3]
+         if exam is None:
+             raise HTTPException(status_code=404, detail="Exam not found.")
+ 
+-        # The question must be on this exam; its exam entry comes from here,
+-        # not from the client.
+-        exam_item: ExamItem | None = session.exec(
+-            select(ExamItem).where(ExamItem.exam_id == attempt.exam_id, ExamItem.item_id == payload.item_id)
+-        ).first()
+-
+         now = datetime.now(timezone.utc)
+         deadline = AttemptService._deadline(attempt, exam)
+         if attempt.status == AttemptStatus.STARTED and deadline is not None and now >= deadline:
+@@ -422,13 +433,7 @@ class AttemptService:
+         if exam_item is None:
+             raise HTTPException(status_code=422, detail="This question isn't part of the exam.")
+ 
+-        existing = session.exec(
+-            select(ResponseModel).where(
+-                ResponseModel.attempt_id == attempt_id,
+-                ResponseModel.item_id == payload.item_id,
+-            )
+-        ).first()
+-
++        # Every field is set here (none by the database), so nothing is re-read after saving.
+         if existing:
+             existing.answer = payload.answer
+             existing.time_spent_seconds = payload.time_spent_seconds
+@@ -436,7 +441,6 @@ class AttemptService:
+             existing.updated_at = now
+             session.add(existing)
+             session.commit()
+-            session.refresh(existing)
+             return existing
+ 
+         response = ResponseModel(
+@@ -450,7 +454,6 @@ class AttemptService:
+         )
+         session.add(response)
+         session.commit()
+-        session.refresh(response)
+         return response
+ 
+     @staticmethod
+@@ -687,13 +690,26 @@ class AttemptService:
+ 
+     @staticmethod
+     def get_attempt(session: Session, attempt_id: UUID, user_id: UUID) -> AttemptModel:
+-        attempt = session.exec(
+-            select(AttemptModel).where(AttemptModel.id == attempt_id)
++        attempt, _ = AttemptService.get_attempt_with_exam(session, attempt_id, user_id)
++        return attempt
++
++    @staticmethod
++    def get_attempt_with_exam(
++        session: Session, attempt_id: UUID, user_id: UUID,
++    ) -> tuple[AttemptModel, ExamModel | None]:
++        """The candidate's attempt and its exam in one query, expiry enforced."""
++        row = session.exec(
++            select(AttemptModel, ExamModel)
++            .outerjoin(ExamModel, col(ExamModel.id) == AttemptModel.exam_id)
++            .where(AttemptModel.id == attempt_id)
+         ).first()
+-        if not attempt or attempt.student_id != user_id:
++        if row is None or row[0].student_id != user_id:
+             raise HTTPException(status_code=404, detail="Attempt not found.")
+-        return AttemptService._enforce_time_limit(session, attempt)
+-        # return attempt
++        attempt: AttemptModel = row[0]
++        exam: ExamModel | None = row[1]
++        if exam is not None:
++            attempt = AttemptService._enforce_time_limit_new(session, attempt, exam)
++        return attempt, exam
+ 
+     @staticmethod
+     def get_attempt_status(
+@@ -1726,12 +1742,15 @@ class AttemptService:
+ 
+ 
+     @staticmethod
+-    def _to_attempt_read(session: Session, attempt: AttemptModel, for_student: bool = False) -> AttemptRead:
++    def _to_attempt_read(
++        session: Session, attempt: AttemptModel, for_student: bool = False, exam: ExamModel | None = None,
++    ) -> AttemptRead:
+         """
+         for_student: the candidate's own view. If the exam doesn't show results,
+-        scores and pass/fail are left out.
++        scores and pass/fail are left out. Pass `exam` when it's already loaded.
+         """
+-        exam = session.exec(select(ExamModel).where(ExamModel.id == attempt.exam_id)).first()
++        if exam is None or exam.id != attempt.exam_id:
++            exam = session.exec(select(ExamModel).where(ExamModel.id == attempt.exam_id)).first()
+         show_result: bool = (bool(exam.show_result_immediately) if exam else True) or attempt.practice
+         hide: bool = for_student and not show_result
+         now = datetime.now(timezone.utc)
+diff --git a/backend/services/cbt_service/cbt_service/tests/test_attempts.py b/backend/services/cbt_service/cbt_service/tests/test_attempts.py
+index d44c97c..48881e3 100644
+--- a/backend/services/cbt_service/cbt_service/tests/test_attempts.py
++++ b/backend/services/cbt_service/cbt_service/tests/test_attempts.py
+@@ -554,4 +554,61 @@ def test_reset_clears_violation_count(
+     assert result.status_code == 201
+     data = result.json()
+     assert data["violation_count"] == 1  # not 3
+-    assert data["exam_terminated"] is False
+\ No newline at end of file
++    assert data["exam_terminated"] is False
++
++def test_autosave_and_attempt_load_use_few_queries(client, student_headers):
++    """The busiest exam requests stay cheap: each query holds a pooled connection
++    longer, and 50+ candidates autosave at once (a pool ran out in a live exam)."""
++    from collections.abc import Iterator
++    from typing import Any
++
++    from sqlalchemy import event
++
++    from cbt_service.database.database import database
++    from cbt_service.main import app
++
++    def prod_like_session() -> Iterator[Session]:
++        # As in production: loaded rows stay readable after commit, without a re-read.
++        with Session(engine, expire_on_commit=False) as session:
++            yield session
++
++    attempt = start_attempt(client, student_headers)
++    item_id = uuid4()
++    ensure_on_exam(attempt["id"], str(item_id))
++    body = {"item_id": str(item_id), "exam_item_id": str(item_id), "answer": ["A"],
++            "time_spent_seconds": 5, "is_flagged": False}
++
++    statements: list[str] = []
++
++    def count(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
++        statements.append(statement.split()[0].upper())
++
++    app.dependency_overrides[database.get_session] = prod_like_session
++    event.listen(engine, "before_cursor_execute", count)
++    try:
++        first = client.post(f"/api/v1/attempts/{attempt['id']}/responses", json=body, headers=student_headers)
++        assert first.status_code == 200, first.json()
++        assert statements == ["SELECT", "INSERT"], statements
++
++        statements.clear()
++        again = client.post(
++            f"/api/v1/attempts/{attempt['id']}/responses", json={**body, "answer": ["B"]}, headers=student_headers,
++        )
++        assert again.status_code == 200 and again.json()["answer"] == ["B"]
++        assert statements == ["SELECT", "UPDATE"], statements
++
++        statements.clear()
++        loaded = client.get(f"/api/v1/attempts/{attempt['id']}", headers=student_headers)
++        assert loaded.status_code == 200 and loaded.json()["status"] == "started"
++        assert statements == ["SELECT"], statements
++    finally:
++        event.remove(engine, "before_cursor_execute", count)
++        from .conftest import override_get_db
++        app.dependency_overrides[database.get_session] = override_get_db
++
++    # Another candidate's attempt is still not theirs, and a question not on the exam is refused.
++    other = make_auth_header({"sub": str(uuid4()), "org_id": str(ORG_ID), "role": "student", "verified": True,
++                              "type": "access", "jti": str(uuid4()), "exp": 9999999999})
++    assert client.post(f"/api/v1/attempts/{attempt['id']}/responses", json=body, headers=other).status_code == 404
++    stray = {**body, "item_id": str(uuid4())}
++    assert client.post(f"/api/v1/attempts/{attempt['id']}/responses", json=stray, headers=student_headers).status_code == 422

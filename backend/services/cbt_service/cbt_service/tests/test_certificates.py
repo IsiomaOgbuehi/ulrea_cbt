@@ -217,7 +217,7 @@ def test_bands_awards_and_outside_checks(client: TestClient, admin_headers: H, s
 
 
 def test_award_certificates(client: TestClient, admin_headers: H, student_headers: H, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def only_known(self: Any, ids: list[UUID], org_id: UUID) -> list[UUID]:
+    async def only_known(self: Any, ids: list[UUID], org_id: UUID, include_pending: bool = False) -> list[UUID]:
         return [i for i in ids if i == STUDENT_ID]
     monkeypatch.setattr("cbt_service.clients.auth_client.AuthClient.filter_student_ids", only_known)
     body = {"title": "Best in Mathematics", "reason": "For the highest mark in SS2, 2025/2026", "student_ids": [str(STUDENT_ID), str(uuid4())]}
@@ -231,3 +231,32 @@ def test_award_certificates(client: TestClient, admin_headers: H, student_header
     assert row["kind"] == "award"
     again = client.post(f"{V1}/certificates/{row['id']}/reissue", headers=admin_headers)
     assert again.status_code == 200 and again.json()["kind"] == "award" and again.json()["code"] != row["code"]
+
+
+def test_short_codes_are_filled_in_for_each_student(client: TestClient, admin_headers: H, student_headers: H, monkeypatch: pytest.MonkeyPatch) -> None:
+    exam = _exam()
+    _sat(exam, STUDENT_ID, 80)
+    assert _rule(client, admin_headers, exam, title="Certificate in {subject} for {student_name} ({score}) {unknown}").status_code == 200
+    assert client.post(f"{V1}/exams/{exam}/certificates", json={}, headers=admin_headers).json()["issued"] == 1
+    mine = client.get(f"{V1}/me/certificates", headers=student_headers).json()[0]
+    assert "{subject}" not in mine["title"] and "{student_name}" not in mine["title"]
+    assert mine["holder_name"] in mine["title"] and "80%" in mine["title"]
+    assert "{unknown}" in mine["title"]          # unknown codes are left as typed
+
+    async def only_known(self: Any, ids: list[UUID], org_id: UUID, include_pending: bool = False) -> list[UUID]:
+        return [i for i in ids if i == STUDENT_ID]
+    monkeypatch.setattr("cbt_service.clients.auth_client.AuthClient.filter_student_ids", only_known)
+    body = {"title": "Head prefect", "reason": "Awarded to {student_name}, ID {verify_id}", "student_ids": [str(STUDENT_ID)]}
+    assert client.post(f"{V1}/certificates/awards", json=body, headers=admin_headers).json()["issued"] == 1
+    award = next(c for c in client.get(f"{V1}/me/certificates", headers=student_headers).json() if c["kind"] == "award")
+    assert award["reason"] == f"Awarded to {award['holder_name']}, ID {award['code']}"
+    row = next(r for r in client.get(f"{V1}/certificates", headers=admin_headers).json()["items"] if r["kind"] == "award")
+    again = client.post(f"{V1}/certificates/{row['id']}/reissue", headers=admin_headers).json()
+    assert again["reason"] == f"Awarded to {again['holder_name']}, ID {again['code']}"   # the new ID, not the old one
+
+
+def test_short_code_fill() -> None:
+    from cbt_service.services.certificates.short_codes import fill
+    assert fill("For {student_name} in { subject }", {"student_name": "Ada", "subject": "Maths"}) == "For Ada in Maths"
+    assert fill("Score: {score} {band}", {"score": "", "band": ""}) == "Score:"
+    assert fill("No codes", {}) == "No codes" and fill(None, {}) is None

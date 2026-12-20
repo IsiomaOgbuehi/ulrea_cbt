@@ -34,11 +34,13 @@ from cbt_service.schemas.certificate_schemas import (
 )
 from cbt_service.schemas.current_user import CurrentUser
 from cbt_service.services.certificates.codes import make_code
+from cbt_service.services.certificates import short_codes
 from cbt_service.services.certificates.numbers import BadPattern, check_pattern, render as render_number, uses_seq
 from cbt_service.services.exam_service import ExamService
 from cbt_service.services.marking.scoring import pass_threshold
 
 DEFAULT_TITLE: str = "Certificate of Achievement"
+REASON_MAX: int = 300           # the reason column's size; a filled-in reason can grow past what was typed
 
 
 @dataclass(frozen=True)
@@ -387,13 +389,22 @@ class CertificateService:
         for sid in student_ids:
             s: Standing | None = stand.get((exam.id, sid))
             holder: str = names.get(sid) or ""
+            score: float | None = s.score if s else None
+            code: str = CertificateService._unused_code(session)
+            own_title: str = short_codes.fill(title, {
+                "student_name": holder, "exam": exam.title, "subject": subject.name if subject else "",
+                # Only when the issuer shows scores: a hidden score stays hidden.
+                "score": short_codes.score_text(score) if settings.show_score_on_verify else "",
+                "band": rule.band_for(score) or "", "date": short_codes.cert_date(now),
+                "valid_until": short_codes.cert_date(expires), "org": org.name,
+            }) or DEFAULT_TITLE
             cert = Certificate(
-                code=CertificateService._unused_code(session), org_id=exam.org_id, student_id=sid, exam_id=exam.id,
-                title=title, holder_name=holder, score=s.score if s else None, issued_by=actor_id,
-                band=rule.band_for(s.score if s else None),
+                code=code, org_id=exam.org_id, student_id=sid, exam_id=exam.id,
+                title=own_title, holder_name=holder, score=score, issued_by=actor_id,
+                band=rule.band_for(score),
                 issued_at=now, expires_at=expires,
                 snapshot=CertificateService._snapshot(
-                    exam, subject.name if subject else None, title, holder, s.score if s else None,
+                    exam, subject.name if subject else None, own_title, holder, score,
                     rule, settings, org, now, expires, design,
                 ),
             )
@@ -410,6 +421,7 @@ class CertificateService:
         """Give each certificate its number from the pattern ({SEQ} reserved atomically)."""
         pattern: str | None = settings.number_pattern
         if not pattern or not certs:
+            CertificateService._fill_number(certs)
             return
         first: int = 1
         if uses_seq(pattern):
@@ -425,12 +437,31 @@ class CertificateService:
             cert.number = render_number(pattern, seq=first + i, org_name=org_name, exam_title=exam_title, when=now)
             cert.snapshot = {**cert.snapshot, "number": cert.number}
             session.add(cert)
+        CertificateService._fill_number(certs)
+
+    @staticmethod
+    def _fill_number(certs: list[Certificate]) -> None:
+        """{number} and {verify_id} in a title or reason, once the certificate has
+        both (the number is empty without a format)."""
+        for cert in certs:
+            for key in ("title", "reason"):
+                text: str | None = cert.snapshot.get(key)
+                if short_codes.has_code(text, "number") or short_codes.has_code(text, "verify_id"):
+                    filled = short_codes.fill(text, {"number": cert.number or "", "verify_id": cert.code})
+                    if key == "reason" and filled:
+                        filled = filled[:REASON_MAX]
+                    cert.snapshot = {**cert.snapshot, key: filled}
+                    setattr(cert, key, filled or getattr(cert, key))
 
     @staticmethod
     def _commit_numbered(session: Session, settings: CertificateSettings, certs: list[Certificate], org_name: str,
                          exam_title: str | None, now: datetime) -> None:
         """Number and save; a clash of verify IDs or random numbers (very rare) is retried."""
+        # Titles as they were before {number} / {verify_id} were filled, for a retry.
+        unfilled: list[tuple[str, str | None, dict[str, Any]]] = [(c.title, c.reason, dict(c.snapshot)) for c in certs]
         for attempt in range(3):
+            for cert, (title, reason, snapshot) in zip(certs, unfilled):
+                cert.title, cert.reason, cert.snapshot = title, reason, snapshot
             CertificateService._number(session, settings, certs, org_name, exam_title, now)
             try:
                 session.commit()
@@ -637,16 +668,26 @@ class CertificateService:
         issued: list[Certificate] = []
         for sid in dict.fromkeys(payload.student_ids):
             holder: str = names.get(sid) or ""
+            code: str = CertificateService._unused_code(session)
+            values: dict[str, str] = {
+                "student_name": holder, "org": org.name, "date": short_codes.cert_date(now),
+                "valid_until": short_codes.cert_date(expires),
+                "exam": "", "subject": "", "score": "", "band": "",
+            }
+            title: str = short_codes.fill(payload.title, values) or payload.title
+            reason: str | None = (short_codes.fill(payload.reason, values) or "")[:REASON_MAX] or None
             snapshot: dict[str, Any] = {
-                "holder_name": holder, "title": payload.title, "reason": payload.reason,
+                # As typed, with its {codes}: a reissue fills them in afresh.
+                "typed": {"title": payload.title, "reason": payload.reason},
+                "holder_name": holder, "title": title, "reason": reason,
                 "exam_title": None, "subject_name": None, "score": None, "band": None, "show_score": False,
                 "org": {"name": org.name, "logo_url": org.logo_url},
                 "design": design,
                 "issued_at": now.isoformat(), "expires_at": expires.isoformat() if expires else None,
             }
             cert = Certificate(
-                code=CertificateService._unused_code(session), org_id=org_id, student_id=sid, exam_id=None,
-                title=payload.title, reason=payload.reason, holder_name=holder, score=None, issued_by=actor_id,
+                code=code, org_id=org_id, student_id=sid, exam_id=None,
+                title=title, reason=reason, holder_name=holder, score=None, issued_by=actor_id,
                 issued_at=now, expires_at=expires, snapshot=snapshot,
             )
             session.add(cert)

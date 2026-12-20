@@ -34,6 +34,15 @@ class Settings(BaseSettings):
     
     # Redis
     REDIS_URL: str | None = None
+    # Request limits (see core/security.py). Per minute; 0 turns a limit off.
+    RATE_LIMIT_PER_USER_PER_MINUTE: int = 300
+    # Anonymous requests (sign-in pages) per network address. A school signs in
+    # from one address, so this is high: it stops floods, not classrooms.
+    # Guessing one account's password is stopped separately (login_guard).
+    RATE_LIMIT_PER_NETWORK_PER_MINUTE: int = 1500
+    # Same value as PROXY_SHARED_SECRET in the web app: only requests through
+    # the app's proxy are served (webhooks and internal routes excepted).
+    PROXY_SHARED_SECRET: str | None = None
     # REDIS_HOST: str = "localhost"
     # REDIS_PORT: int = 6379
     

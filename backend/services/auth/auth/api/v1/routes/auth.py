@@ -15,6 +15,7 @@ from auth.api_models import SignUp, SignUpResponse
 from auth.database.schema import OrganizationModel, UserModel, OrganizationRead
 from auth.api_models.user_api_models import StaffUserResponse, UserRead, UserReadResponse
 from auth.utility.password.password_harsher import PasswordHasher
+from auth.utility.security import login_guard
 import jwt
 from auth.utility.redis.token_blacklist import (
     claim_refresh, remember_rotation, revoke, revoke_session, rotation_for, session_revoked,
@@ -189,10 +190,23 @@ def _login_sync(session: Session, username: str, password: str) -> _LoginResult:
     
 
 '''LOGIN 🔐 '''
+def _guarded_login_sync(session: Session, username: str, password: str) -> _LoginResult:
+    """Wrong passwords count towards a lockout of that account (see login_guard)."""
+    login_guard.ensure_allowed("staff", username)
+    try:
+        result = _login_sync(session, username, password)
+    except HTTPException as error:
+        if error.status_code == 401:
+            login_guard.record_failure("staff", username)
+        raise
+    login_guard.clear("staff", username)
+    return result
+
+
 @router.post(AuthRoutes.LOGIN.value, response_model=LoginResponse)
 async def login(form_data: Annotated[OAuth2PasswordRequestForm, Depends()], session: SessionDep):
 
-    result = await run_in_threadpool(_login_sync, session, form_data.username, form_data.password)
+    result = await run_in_threadpool(_guarded_login_sync, session, form_data.username, form_data.password)
     if result.needs_otp_for is not None:
         detail = await handle_unverified_user(result.needs_otp_for)
         raise HTTPException(status_code=403, detail=detail)

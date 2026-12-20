@@ -171,7 +171,7 @@ def mock_auth_client(monkeypatch):
 @pytest.fixture
 def all_students_valid(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pretend every submitted ID is an active student in the caller's org."""
-    async def _all_valid(self: AuthClient, student_ids: list[UUID], org_id: UUID) -> list[UUID]:
+    async def _all_valid(self: AuthClient, student_ids: list[UUID], org_id: UUID, include_pending: bool = False) -> list[UUID]:
         return list(dict.fromkeys(student_ids))
 
     monkeypatch.setattr(AuthClient, "filter_student_ids", _all_valid)

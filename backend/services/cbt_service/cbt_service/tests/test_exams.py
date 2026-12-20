@@ -315,7 +315,7 @@ def test_assign_students_to_approved_exam(client, teacher_headers, admin_headers
 def test_assign_rejects_students_not_in_org(
     client, teacher_headers, admin_headers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def _none_valid(self: AuthClient, student_ids: list[UUID], org_id: UUID) -> list[UUID]:
+    async def _none_valid(self: AuthClient, student_ids: list[UUID], org_id: UUID, include_pending: bool = False) -> list[UUID]:
         return []
 
     monkeypatch.setattr(AuthClient, "filter_student_ids", _none_valid)
@@ -332,7 +332,7 @@ def test_assign_rejects_students_not_in_org(
 def test_assign_returns_502_when_auth_service_down(
     client, teacher_headers, admin_headers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def _boom(self: AuthClient, student_ids: list[UUID], org_id: UUID) -> list[UUID]:
+    async def _boom(self: AuthClient, student_ids: list[UUID], org_id: UUID, include_pending: bool = False) -> list[UUID]:
         raise RuntimeError("down")
 
     monkeypatch.setattr(AuthClient, "filter_student_ids", _boom)

@@ -33,6 +33,9 @@ class BulkUserRequest(BaseModel):
 class FilterStudentsRequest(BaseModel):
     user_ids: list[UUID] = Field(max_length=500)
     org_id: UUID
+    # Also students who haven't signed in for the first time yet (pending):
+    # fine for certificates, badges and results, which don't need them to sign in.
+    include_pending: bool = False
 
 
 @router.get(
@@ -122,9 +125,13 @@ def filter_active_students_internal(
     session: SessionDep,
     _: str = Depends(verify_internal_secret),
 ) -> list[UUID]:
-    """Return the subset of user_ids that are ACTIVE students in org_id."""
+    """Return the subset of user_ids that are ACTIVE students in org_id
+    (or pending too, with include_pending)."""
     if not payload.user_ids:
         return []
+    statuses: list[MembershipStatus] = [MembershipStatus.ACTIVE]
+    if payload.include_pending:
+        statuses.append(MembershipStatus.PENDING)
 
     valid_ids: list[UUID] = list(
         session.exec(
@@ -132,7 +139,7 @@ def filter_active_students_internal(
                 OrgMembership.org_id == payload.org_id,
                 col(OrgMembership.user_id).in_(payload.user_ids),
                 OrgMembership.role == UserRole.STUDENT,
-                OrgMembership.status == MembershipStatus.ACTIVE,
+                col(OrgMembership.status).in_(statuses),
             )
         ).all()
     )

@@ -1,0 +1,21 @@
+Method,Name,Error,Occurrences
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/85972c0b-6fdc-4ba4-ab4f-39cf5ad87ffc/exam', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/ef556f09-1394-4d68-adae-f82bc1d5a86e/exam', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/9a7c8a34-1ba4-436e-a029-2fa815e2c85f/exam', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/c05f7623-f806-4061-9cff-2d8d0f6a87da/exam', 0, original=The read operation timed out)",1
+POST,start attempt,CatchResponseError('500: Internal Server Error'),302
+POST,start attempt,"CatchResponseError('422: {""detail"":[{""type"":""model_attributes_type"",""loc"":[""body""],""msg"":""Input should be a valid dictionary or object to extract fields from"",""input"":""{\\""exam_id\\"": \\""899432f5-f643-4e1a-9bd2-6f6c6d675709\\"", \\')",4104
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/7bbf16c6-e749-4fff-828a-b04c1be636a7/exam', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/c3c8c931-dc75-45a9-9ef4-607184071060/exam', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/d0ff0bce-00e5-43b0-939c-59acd87c6a7e/exam', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/f665ec7b-d04b-4dd7-b7c6-b98bfff08148/exam', 0, original=The read operation timed out)",1
+POST,save answer,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/48891ea9-a2dd-4194-a983-14f5b1b9e20a/responses', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/9f3fc3fb-5160-4335-a748-02bef2d590cb/exam', 0, original=The read operation timed out)",1
+POST,start attempt,CatchResponseError('502: EOF\n'),1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/8fcb8069-e34a-457b-a40f-5fe8d81f40c3/exam', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/2ba74870-6e2d-43f2-882f-2512e1acba45/exam', 0, original=The read operation timed out)",1
+GET,status,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/48891ea9-a2dd-4194-a983-14f5b1b9e20a/status', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/ab36e2f4-7ead-4d70-b4e3-f4ba60ae8979/exam', 0, original=The read operation timed out)",1
+GET,load saved answers,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/48891ea9-a2dd-4194-a983-14f5b1b9e20a/responses', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/00702aa3-a48f-47a7-b6dd-a5c5045daa85/exam', 0, original=The read operation timed out)",1
+GET,load questions,"RetriesExceeded('https://cbt-service-staging.fastapicloud.dev/api/v1/attempts/0fe57082-7049-492d-a245-03b1156b6c78/exam', 0, original=The read operation timed out)",1

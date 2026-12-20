@@ -3,7 +3,7 @@ import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
-from sqlmodel import select
+from sqlmodel import Session, select
 from fastapi.responses import StreamingResponse
 from datetime import UTC, datetime
 from io import BytesIO
@@ -17,6 +17,7 @@ from auth.services.user.user_management_service import UserManagementService
 from auth.utility.email.email_service import EmailService
 from auth.api.v1.routes.auth import IS_DEV
 from auth.utility.password.password_harsher import PasswordHasher
+from auth.utility.security import login_guard
 from auth.utility.jwt.jwt import create_access_token, create_refresh_token
 from auth.api.v1.auth_routes import AuthRoutes
 from auth.utility.jwt.token_activation import create_staff_activation_token, verify_staff_activation_token
@@ -718,13 +719,27 @@ def get_student_security_question(
 def student_login(
     payload: StudentLoginRequest,
     session: SessionDep,
-):
+) -> StudentLoginResponse:
+    # Wrong access codes and wrong answers count towards a lockout of that code.
+    login_guard.ensure_allowed("student", payload.access_code)
+    try:
+        response = _student_login(payload, session)
+    except HTTPException as error:
+        if error.status_code == 401:
+            login_guard.record_failure("student", payload.access_code)
+        raise
+    login_guard.clear("student", payload.access_code)
+    return response
+
+
+def _student_login(payload: StudentLoginRequest, session: Session) -> StudentLoginResponse:
     user = session.exec(
         select(UserModel).where(UserModel.access_code == payload.access_code)
     ).first()
 
+    # Same answer as a wrong security answer: doesn't reveal which codes exist.
     if user is None:
-      raise HTTPException(status_code=404, detail="User Not Found.")
+        raise HTTPException(status_code=401, detail="Invalid access code or answer.")
 
     membership = session.exec(
         select(OrgMembership).where(
@@ -1046,7 +1061,20 @@ def student_forgot_password_verify(
 def student_reset_password(
     payload: StudentResetPasswordRequest,
     session: SessionDep,
-):
+) -> StudentFirstLoginResponse:
+    # Shares the sign-in lockout: this route also checks the security answer.
+    login_guard.ensure_allowed("student", payload.access_code)
+    try:
+        response = _student_reset_password(payload, session)
+    except HTTPException as error:
+        if error.status_code == 401:
+            login_guard.record_failure("student", payload.access_code)
+        raise
+    login_guard.clear("student", payload.access_code)
+    return response
+
+
+def _student_reset_password(payload: StudentResetPasswordRequest, session: Session) -> StudentFirstLoginResponse:
     """
     Verifies current security answer, then replaces Q&A with new one.
     Issues tokens on success so the student is logged in immediately.

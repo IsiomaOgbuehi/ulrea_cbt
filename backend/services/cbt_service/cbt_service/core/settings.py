@@ -10,6 +10,33 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "dev"
 
     # Database
+    # Connections per process. During an exam every autosave and heartbeat needs
+    # one briefly; keep pool_size + max_overflow (x replicas) under the
+    # database's connection limit.
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 5
+    # How long a request waits for a free connection before failing. Matches the
+    # web app's 30s request timeout, so a short database slowdown makes saves
+    # slower instead of failing them.
+    DB_POOL_TIMEOUT: int = 30
+    # Request limits (see core/security.py). Per minute; 0 turns a limit off.
+    # Signed-in users: an exam page makes ~3-10 requests a minute.
+    RATE_LIMIT_PER_USER_PER_MINUTE: int = 600
+    # Anonymous requests per network address (a school shares one): high, against floods.
+    RATE_LIMIT_PER_NETWORK_PER_MINUTE: int = 1200
+    # Set the same value here and as PROXY_SHARED_SECRET in the web app: only
+    # requests through the app's proxy are served. Unset: anyone may call the API.
+    PROXY_SHARED_SECRET: str | None = None
+        # Live exams on Redis (answers buffered then written in bulk, status and
+    # questions cached). Off: every request goes straight to the database, as
+    # before. Also falls back to the database on its own whenever Redis fails.
+    LIVE_EXAM_REDIS: bool = True
+    # How often buffered answers are written to the database (seconds).
+    ANSWER_FLUSH_SECONDS: float = 2.0
+    # Attempts allowed to start per second per exam; more wait their turn (429 +
+    # Retry-After). The exam clock only starts once the questions load, so
+    # waiting costs candidates no time. 0 = no limit.
+    ATTEMPT_STARTS_PER_SECOND: int = 150
     DATABASE_URL: str = "" #  "postgresql://admin:admin@localhost:5432/item_bank" # 
 
     POSTGRES_SERVER: str | None = None
